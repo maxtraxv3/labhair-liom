@@ -1,4 +1,9 @@
-"""Discord-inspired dark theme colors for the Flet GUI."""
+"""Original dark palette for the Labhair-liom Flet GUI.
+
+The layout is inspired by common chat applications, but the palette, name,
+and all assets are original.  No Discord trademarks, logos, fonts, or
+copyrighted artwork are used here.
+"""
 
 # Backgrounds
 BG = "#313338"           # Main background
@@ -14,9 +19,9 @@ FG_DIM = "#949ba4"       # Secondary text
 FG_SYS = "#23a55a"       # System messages
 FG_MUTED = "#6d6f78"     # Muted text
 
-# Accent
-ACCENT = "#5865f2"       # Blurple (Discord blue)
-ACCENT_HOVER = "#4752c4" # Darker blurple
+# Accent — original violet, deliberately not any third-party brand colour
+ACCENT = "#6c5ce7"
+ACCENT_HOVER = "#5a49c9"
 
 # Live / streaming red
 RED = "#f23f43"          # Screen-share active / error red
@@ -30,7 +35,7 @@ STATUS_INVISIBLE = "#80848e"
 
 # Reactions
 REACTION_BG = "#2b2d31"
-REACTION_BORDER = "#5865f2"
+REACTION_BORDER = "#6c5ce7"
 REACTION_BG_HOVER = "#35373c"
 
 # Dividers

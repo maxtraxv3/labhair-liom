@@ -5,6 +5,7 @@ Handles private 1-to-1 messaging between users.
 
 from __future__ import annotations
 
+import json
 from typing import Optional
 from shared.database import Database
 
@@ -19,19 +20,34 @@ class DMManager:
         recipient_id: int,
         content: str,
         attachments: Optional[list] = None,
+        e2e: Optional[dict] = None,
     ) -> dict:
         if not recipient_id:
             return {'success': False, 'error': 'recipient_id required'}
         if sender_id == recipient_id:
             return {'success': False, 'error': 'cannot DM yourself'}
-        if not content or not content.strip():
-            return {'success': False, 'error': 'content required'}
-        if len(content) > 2000:
-            return {'success': False, 'error': 'message too long (max 2000 chars)'}
 
         recipient = await self.db.get_user_by_id(recipient_id)
         if not recipient:
             return {'success': False, 'error': 'recipient not found'}
+
+        if e2e is not None:
+            if not isinstance(e2e, dict):
+                return {'success': False, 'error': 'invalid e2e envelope'}
+            envelope = json.dumps(e2e, separators=(",", ":"))
+            dm_id = await self.db.save_dm(
+                sender_id, recipient_id, envelope, is_e2e=True
+            )
+            return {'success': True, 'dm': {
+                'id': dm_id, 'sender_id': sender_id,
+                'recipient_id': recipient_id, 'content': envelope,
+                'is_e2e': True,
+            }}
+
+        if not content or not content.strip():
+            return {'success': False, 'error': 'content required'}
+        if len(content) > 2000:
+            return {'success': False, 'error': 'message too long (max 2000 chars)'}
 
         dm_id = await self.db.save_dm(
             sender_id, recipient_id, content.strip(), attachments=attachments,

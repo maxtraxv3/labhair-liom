@@ -1,7 +1,8 @@
 """File sharing — generic file transfer with E2E encryption.
 
 Files are sent as raw bytes with a metadata header. Received files are
-saved to a configurable directory. The 1 MiB protocol limit applies.
+saved to a configurable directory. The transport frame ceiling (32 MiB in
+this build) applies; the per-file guard leaves headroom for base64/JSON.
 
 Wire format (inside the encrypted FILE payload)::
 
@@ -21,7 +22,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-MAX_FILE_SIZE = (1 << 20) - 4096  # ~1 MiB minus overhead for base64 + JSON envelope
+MAX_FILE_SIZE = 16 * 1024 * 1024  # raw bytes; base64 + JSON stays under 32 MiB
 
 
 def _get_save_dir() -> Path:

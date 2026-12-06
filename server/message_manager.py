@@ -6,6 +6,7 @@ editing, deleting, reacting to messages.
 
 from __future__ import annotations
 
+import json
 from typing import Any, Optional
 from shared.database import Database
 
@@ -22,9 +23,24 @@ class MessageManager:
         attachments: Optional[Any] = None,
         embeds: Optional[Any] = None,
         reply_to_id: Optional[int] = None,
+        e2e: Optional[dict] = None,
     ) -> dict:
         if not channel_id:
             return {'success': False, 'error': 'channel_id required'}
+
+        if e2e is not None:
+            if not isinstance(e2e, dict):
+                return {'success': False, 'error': 'invalid e2e envelope'}
+            envelope = json.dumps(e2e, separators=(",", ":"))
+            msg_id = await self.db.save_message(
+                channel_id, author_id, envelope,
+                reply_to_id=reply_to_id, is_e2e=True,
+            )
+            return {'success': True, 'message': {
+                'id': msg_id, 'content': envelope, 'is_e2e': True,
+                'author_id': author_id, 'channel_id': channel_id,
+            }}
+
         if not content or not content.strip():
             return {'success': False, 'error': 'content required'}
         if len(content) > 2000:
@@ -51,7 +67,26 @@ class MessageManager:
             msg['reactions'] = await self.db.get_reactions(msg['id'])
         return {'success': True, 'messages': messages}
 
-    async def edit_message(self, message_id: int, user_id: int, content: str) -> dict:
+    async def edit_message(
+        self, message_id: int, user_id: int, content: str,
+        e2e: Optional[dict] = None,
+    ) -> dict:
+        if e2e is not None:
+            if not isinstance(e2e, dict):
+                return {'success': False, 'error': 'invalid e2e envelope'}
+            envelope = json.dumps(e2e, separators=(",", ":"))
+            ok = await self.db.edit_message(
+                message_id, user_id, envelope, is_e2e=True
+            )
+            if ok:
+                return {
+                    'success': True,
+                    'message_id': message_id,
+                    'is_e2e': True,
+                    'content': envelope,
+                }
+            return {'success': False, 'error': 'message not found or not yours'}
+
         if not content or not content.strip():
             return {'success': False, 'error': 'content required'}
         if len(content) > 2000:

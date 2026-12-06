@@ -25,6 +25,9 @@ class MsgType(IntEnum):
     VIDEO = 0x40
     IMAGE = 0x45
     FILE = 0x46
+    PUBLISH_KEYS = 0x47
+    KEY_GET = 0x48
+    USER_KEYS = 0x49
     CONTROL = 0x50
     ERROR = 0x7F
 
@@ -134,7 +137,10 @@ class MsgType(IntEnum):
 
 
 HEADER = struct.Struct("!IB")  # length (payload only), type
-MAX_PAYLOAD = 1 << 20  # 1 MiB
+# Hard transport ceiling.  The relay's optional --max-attachment-size applies
+# below this; 0 means no application-level cap.  32 MiB leaves room for a
+# ~24 MiB binary attachment after base64 + JSON overhead.
+MAX_PAYLOAD = 32 << 20  # 32 MiB
 
 
 @dataclass
@@ -159,21 +165,27 @@ def unpack_json(payload: bytes) -> dict[str, Any]:
 class FrameReader:
     """Incremental length-prefixed frame parser."""
 
-    MAX_BUFFER = 2 * (1 << 20)  # 2 MiB max buffer before disconnect
+    MAX_BUFFER = MAX_PAYLOAD + (64 * 1024)  # one max frame + slack
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        max_payload: int | None = None,
+        max_buffer: int | None = None,
+    ) -> None:
         self._buf = bytearray()
+        self.max_payload = max_payload if max_payload is not None else MAX_PAYLOAD
+        self.max_buffer = max_buffer if max_buffer is not None else self.MAX_BUFFER
 
     def feed(self, data: bytes) -> list[Packet]:
         self._buf.extend(data)
-        if len(self._buf) > self.MAX_BUFFER:
+        if len(self._buf) > self.max_buffer:
             raise ValueError(f"buffer overflow: {len(self._buf)} bytes")
         out: list[Packet] = []
         while True:
             if len(self._buf) < HEADER.size:
                 break
             length, mtype = HEADER.unpack_from(self._buf, 0)
-            if length > MAX_PAYLOAD:
+            if length > self.max_payload:
                 raise ValueError(f"frame too large: {length}")
             total = HEADER.size + length
             if len(self._buf) < total:

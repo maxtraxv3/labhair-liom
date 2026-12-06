@@ -1,0 +1,4 @@
+# Build-time tools for standalone desktop bundles.
+# Not needed to run from source.
+pyinstaller>=6.10
+flet-cli==0.25.2

@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""E2E encrypted chat client with Labhair-liom video and ADPCM voice."""
+"""Headless client backend for the Labhair-liom desktop UI and Android app.
+
+The interactive terminal client has been removed.  `ChatClient` is the shared
+networking/state layer used by `client/gui_flet.py` and `client/android_app`.
+Running this module directly launches the Flet desktop UI.
+"""
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
+import logging
 import mimetypes
 import os
 import queue
+import ssl
 import sys
 import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,16 +29,41 @@ from typing import TYPE_CHECKING, Callable
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from shared.adpcm import SAMPLE_RATE
-from shared.settings import Settings
+from shared.settings import Settings, config_dir
 from shared.crypto import (
     SessionKeys,
     b64,
     b64d,
+    decrypt_server_payload,
     derive_session,
-    generate_identity,
+    encrypt_server_payload,
+    identity_fingerprint,
     new_ephemeral,
+    sign_identity,
+    sign_key_exchange,
+    sign_server_envelope,
+    unwrap_message_key,
+    verify_identity,
+    verify_key_exchange,
+    verify_server_envelope,
+    wrap_message_key,
 )
-from shared.protocol import FrameReader, MsgType, Packet, pack_json, unpack_json
+from shared.identity import (
+    export_identity_backup,
+    load_identity_backup,
+    load_or_create_identity,
+    save_identity_file,
+    public_ed25519,
+    public_x25519,
+)
+from shared.protocol import (
+    MAX_PAYLOAD,
+    FrameReader,
+    MsgType,
+    Packet,
+    pack_json,
+    unpack_json,
+)
 from shared.image_share import (
     ImageMessage,
     load_and_convert,
@@ -52,30 +84,13 @@ from shared.file_share import (
     MAX_FILE_SIZE,
 )
 from shared.privacy import inspect_file, neutral_filename, sanitize_image
+from shared.tls import TrustStore, open_connection as open_tls_connection
 
 if TYPE_CHECKING:
     from client.audio_io import VoiceEngine
     from client.video_io import VideoEngine
 
-
-def _enable_windows_vt() -> None:
-    """Enable VT100 escape code processing on Windows console."""
-    if sys.platform != "win32":
-        return
-    try:
-        import ctypes
-        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-        STD_OUTPUT_HANDLE = -11
-        ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
-        handle = kernel32.GetStdHandle(STD_OUTPUT_HANDLE)
-        mode = ctypes.c_ulong()
-        kernel32.GetConsoleMode(handle, ctypes.byref(mode))
-        kernel32.SetConsoleMode(handle, mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING)
-    except Exception:
-        pass  # best-effort; works on Windows Terminal without this
-
-
-_enable_windows_vt()
+log = logging.getLogger("client")
 
 
 class ChatClient:
@@ -110,6 +125,8 @@ class ChatClient:
         upnp: bool = False,
         tls: bool = False,
         tls_no_verify: bool = False,
+        tls_fingerprint: str = "",
+        identity_path: str = "",
     ) -> None:
         self.host = host
         self.port = port
@@ -135,9 +152,10 @@ class ChatClient:
         self.upnp = upnp
         self.tls = tls
         self.tls_no_verify = tls_no_verify
+        self.tls_fingerprint = tls_fingerprint
+        self.identity_path = identity_path
+        self._trust_store = TrustStore()
         self._upnp_mapping = None
-        self._last_shown_seq: dict[str, int] = {}
-        self._frame_lines: int = 0  # lines printed by last video frame (for in-place update)
         self._received_images: dict[str, tuple[ImageMessage, bytes, str]] = {}  # id → (meta, webp, preview)
         self._received_files: dict[str, tuple[FileMessage, bytes]] = {}  # id → (meta, file_bytes)
         self._last_invites: list[dict] = []  # invite list for current server
@@ -153,14 +171,22 @@ class ChatClient:
         self.cam = self.settings.camera_index
         self.monitor = self.settings.screen_monitor
 
-        self.identity_priv, self.identity_pub = generate_identity()
+        (
+            self.identity_priv,
+            self.identity_pub,
+            self.signing_priv,
+            self.signing_pub,
+        ) = load_or_create_identity(identity_path or None)
+        self.identity_sig = sign_identity(self.signing_priv, self.identity_pub)
         self.eph_priv: X25519PrivateKey | None = None
         self.eph_pub: bytes = b""
 
         self.sessions: dict[str, SessionKeys] = {}
         self._seen_sessions: set[str] = set()
         self.peer_identity: dict[str, bytes] = {}
+        self.peer_signing: dict[str, bytes] = {}
         self.peer_display: dict[str, str] = {}
+        self.verified_peers: set[str] = set()
         self.pending_eph: dict[str, bytes] = {}  # peer → their eph pub awaiting ours
 
         self.reader: asyncio.StreamReader | None = None
@@ -170,7 +196,6 @@ class ChatClient:
         self.voice: VoiceEngine | None = None
         self.video: VideoEngine | None = None
         self._stop = asyncio.Event()
-        self._print_lock = threading.Lock()
         self.voice_active_peers: dict[str, bool] = {}
         self.voice_is_active: bool = False
         self.screen_active_peers: dict[str, bool] = {}  # peer uid -> streaming screen
@@ -180,7 +205,15 @@ class ChatClient:
         self.on_speaking_update: Callable[[str, bool], None] | None = None  # fires(user_id, speaking)
         self._gui_queue: queue.Queue | None = None  # set by GUI
         self._gui_mode: bool = False
+        self.on_status: Callable[[str], None] | None = None
         self._channel_keys: dict[int, bytes] = {}  # channel_id → AES-256 key bytes
+        self.max_attachment_bytes: int = 0  # 0 = server imposes no app-level cap
+        self.user_keys: dict[int, dict] = {}  # account id → public E2E keys
+        self._key_fetched: dict[int, float] = {}
+        self._key_waiters: dict[int, list[asyncio.Future]] = {}
+        self._thread_members: dict[int, list[int]] = {}
+        self._thread_member_waiters: dict[int, list[asyncio.Future]] = {}
+        self.server_e2e: bool = True
 
         # Auth state
         self.auth_token: str = ""
@@ -235,44 +268,51 @@ class ChatClient:
         if self._gui_queue is not None:
             self._gui_queue.put(("ui", (msg,), {}))
             return
-        with self._print_lock:
-            sys.stdout.write(msg + "\n")
-            sys.stdout.flush()
+        log.debug("%s", msg)
 
     def ui_status(self, msg: str) -> None:
+        if self.on_status:
+            try:
+                self.on_status(msg)
+            except Exception:
+                pass
         if self._gui_queue is not None:
             self._gui_queue.put(("ui_status", (msg,), {}))
             return
-        self.ui(f"\033[90m* {msg}\033[0m")
+        self.ui(f"* {msg}")
 
     def ui_sys(self, msg: str) -> None:
         if self._gui_queue is not None:
             self._gui_queue.put(("ui_sys", (msg,), {}))
             return
-        self.ui(f"\033[36m* {msg}\033[0m")
+        self.ui(f"* {msg}")
 
     def ui_warning(self, msg: str) -> None:
+        if self.on_status:
+            try:
+                self.on_status(f"Warning: {msg}")
+            except Exception:
+                pass
         if self._gui_queue is not None:
             self._gui_queue.put(("ui_warning", (msg,), {}))
             return
-        self.ui(f"\033[91mWARNING: {msg}\033[0m")
+        self.ui(f"WARNING: {msg}")
 
     def ui_typing(self, username: str) -> None:
         if self._gui_queue is not None:
             self._gui_queue.put(("ui_typing", (username,), {}))
             return
-        # No-op for terminal client
 
     def ui_chat(self, who: str, text: str, mentioned: bool = False) -> None:
         if self._gui_queue is not None:
             self._gui_queue.put(("ui_chat", (who, text), {"mentioned": mentioned}))
             return
-        self.ui(f"\033[1m<{who}>\033[0m {text}")
+        self.ui(f"<{who}> {text}")
         # Play notification sound for incoming messages
         self._play_notification_sound()
         if mentioned:
             self._play_notification_sound()
-            self.ui_sys("💬 You were mentioned!")
+            self.ui_sys("You were mentioned!")
 
     def _play_notification_sound(self, dm: bool = False) -> None:
         """Play a notification beep if enabled in settings."""
@@ -317,34 +357,19 @@ class ChatClient:
             self._gui_queue.put(("ui_file", (file_id, file_bytes, sender, name, mime_type, size), {}))
 
     def ui_video_frame(self, text: str, label: str = "Labhair-liom") -> None:
-        lines = text.splitlines()
-        if not lines:
-            return
-        n = len(lines)
-        with self._print_lock:
-            # Move cursor up to overwrite previous frame if we printed one
-            if self._frame_lines > 0:
-                sys.stdout.write(f"\033[{self._frame_lines + 1}A")
-            # Header line
-            sys.stdout.write(f"\033[33m── {label} ({n} rows) ──\033[0m\033[K\n")
-            for line in lines:
-                sys.stdout.write(line + "\033[K\n")
-            sys.stdout.flush()
-            self._frame_lines = n + 1  # header + frame rows
+        """Legacy ASCII-frame hook.
+
+        The desktop UI renders JPEG frames via `on_remote_video_frame`; this
+        hook is kept for API compatibility but only logs at debug level.
+        """
+        log.debug("%s (%d rows)", label, len(text.splitlines()))
 
     # --- networking ----------------------------------------------------------
 
     async def connect(self) -> None:
         self.loop = asyncio.get_running_loop()
-        ssl_ctx = None
-        if self.tls:
-            import ssl
-            ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-            if self.tls_no_verify:
-                ssl_ctx.check_hostname = False
-                ssl_ctx.verify_mode = ssl.CERT_NONE
         try:
+            sock = None
             if self.tor_proxy:
                 try:
                     from python_socks.async_.asyncio import Proxy
@@ -353,9 +378,29 @@ class ChatClient:
                     raise SystemExit(1)
                 proxy = Proxy.from_url(self.tor_proxy)
                 sock = await proxy.connect(dest_host=self.host, dest_port=self.port)
-                self.reader, self.writer = await asyncio.open_connection(sock=sock, ssl=ssl_ctx)
+
+            if self.tls:
+                self.reader, self.writer = await open_tls_connection(
+                    self.host,
+                    self.port,
+                    sock=sock,
+                    no_verify=self.tls_no_verify,
+                    expected_fingerprint=self.tls_fingerprint or None,
+                    trust_store=self._trust_store,
+                )
+            elif sock is not None:
+                self.reader, self.writer = await asyncio.open_connection(sock=sock)
             else:
-                self.reader, self.writer = await asyncio.open_connection(self.host, self.port, ssl=ssl_ctx)
+                self.reader, self.writer = await asyncio.open_connection(self.host, self.port)
+        except ssl.SSLError as exc:
+            msg = f"TLS error: {exc}"
+            self.ui_status(msg)
+            if self.on_auth_error:
+                try:
+                    self.on_auth_error({"error": msg})
+                except Exception:
+                    pass
+            raise
         except OSError as exc:
             self.ui_status(f"Cannot connect to {self.host}:{self.port} — {exc}")
             raise
@@ -366,6 +411,8 @@ class ChatClient:
                 "display": self.display,
                 "room": self.room,
                 "identity_pub": b64(self.identity_pub),
+                "signing_pub": b64(self.signing_pub),
+                "identity_sig": b64(self.identity_sig),
             },
         )
         await self._send(hello)
@@ -374,12 +421,8 @@ class ChatClient:
             + (" (via Tor)" if self.tor_proxy else "")
             + (" (TLS)" if self.tls else "")
         )
-        self.ui_sys(f"identity fingerprint: {self._fp(self.identity_pub)}")
         self.ui_sys(
-            "commands: /voice on|off|listen  /video on|off  /screen on|off  "
-            "/screen show on|off  /monitor N  /monitors  /region L T W H  "
-            "/peers  /show [camera|screen]  /mic N  /speaker N  /devices  "
-            "/viewer [off]  /sendimage <path>  /sendfile <path>  /images  /files  /download <id>  /help  /quit"
+            f"identity fingerprint: {self._fp(self.identity_pub, self.signing_pub)}"
         )
 
     async def _send(self, pkt: Packet) -> None:
@@ -535,6 +578,28 @@ class ChatClient:
     # --- Message helpers ------------------------------------------------------
 
     async def send_message_send(self, channel_id: int, content: str, **kwargs) -> None:
+        if self.server_e2e and self.db_user_id:
+            try:
+                recipients = self._channel_recipient_ids()
+                if not recipients:
+                    raise ValueError("member list is not loaded yet")
+                envelope = await self._build_server_envelope(
+                    "channel",
+                    f"channel:{channel_id}",
+                    recipients,
+                    content,
+                    kwargs.get("attachments"),
+                )
+                if not self._e2e_envelope_ok(envelope):
+                    return
+                outer = {"channel_id": channel_id, "e2e": envelope}
+                if kwargs.get("reply_to_id"):
+                    outer["reply_to_id"] = kwargs["reply_to_id"]
+                await self._send_request(MsgType.MESSAGE_SEND, outer)
+                return
+            except Exception as exc:
+                self.ui_status(f"encrypted message not sent: {exc}")
+                return
         await self._send_request(MsgType.MESSAGE_SEND, {
             "channel_id": channel_id, "content": content, **kwargs,
         })
@@ -579,34 +644,284 @@ class ChatClient:
             info=b"channel-attachment-key",
         ).derive(raw)
 
+    # --- server-mode E2E ------------------------------------------------------
+
+    @staticmethod
+    def _dm_context(user_a: int, user_b: int) -> str:
+        lo, hi = sorted((int(user_a), int(user_b)))
+        return f"dm:{lo}:{hi}"
+
+    async def _request_user_keys(self, user_ids: list[int], timeout: float = 5.0) -> bool:
+        """Fetch missing public keys for server-mode E2E recipients."""
+        now = time.time()
+        missing = [
+            uid for uid in dict.fromkeys(int(u) for u in user_ids)
+            if uid and uid != self.db_user_id
+            and (
+                uid not in self.user_keys
+                or now - self._key_fetched.get(uid, 0) > 60.0
+            )
+        ]
+        if not missing:
+            return True
+        loop = asyncio.get_running_loop()
+        pending: list[tuple[int, asyncio.Future]] = []
+        for uid in missing:
+            fut = loop.create_future()
+            self._key_waiters.setdefault(uid, []).append(fut)
+            pending.append((uid, fut))
+        try:
+            await self._send_request(MsgType.KEY_GET, {"user_ids": missing})
+            await asyncio.wait_for(
+                asyncio.gather(*(fut for _, fut in pending)), timeout
+            )
+        except asyncio.TimeoutError:
+            for uid, fut in pending:
+                if not fut.done():
+                    fut.cancel()
+                    waiters = self._key_waiters.get(uid)
+                    if waiters and fut in waiters:
+                        waiters.remove(fut)
+        except Exception as exc:
+            for uid, fut in pending:
+                if not fut.done():
+                    fut.cancel()
+                    waiters = self._key_waiters.get(uid)
+                    if waiters and fut in waiters:
+                        waiters.remove(fut)
+            self.ui_status(f"could not fetch E2E keys: {exc}")
+            return False
+        return all(uid in self.user_keys for uid in user_ids if uid != self.db_user_id)
+
+    async def _ensure_thread_members(self, thread_id: int, timeout: float = 5.0) -> list[int]:
+        if thread_id in self._thread_members:
+            return list(self._thread_members[thread_id])
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self._thread_member_waiters.setdefault(thread_id, []).append(fut)
+        try:
+            await self._send_request(MsgType.THREAD_INFO, {"thread_id": thread_id})
+            await asyncio.wait_for(fut, timeout)
+        except Exception:
+            pass
+        return list(self._thread_members.get(thread_id, []))
+
+    def _channel_recipient_ids(self) -> list[int]:
+        result = []
+        for member in self.members:
+            try:
+                uid = int(member.get("id", 0))
+            except (TypeError, ValueError):
+                continue
+            if uid:
+                result.append(uid)
+        return result
+
+    async def _build_server_envelope(
+        self,
+        kind: str,
+        context: str,
+        recipient_ids: list[int],
+        content: str,
+        attachments: list | None = None,
+    ) -> dict:
+        if not self.db_user_id:
+            raise ValueError("not authenticated")
+        recipients = sorted({int(uid) for uid in recipient_ids if uid} | {self.db_user_id}
+        )
+        if not await self._request_user_keys(recipients):
+            raise ValueError("some recipients have not published E2E keys")
+        recipients = sorted(set(recipients) | {self.db_user_id})
+        for uid in recipients:
+            if uid == self.db_user_id:
+                continue
+            keys = self.user_keys[uid]
+            pinned = self.settings.verified_fingerprints.get(f"user:{uid}")
+            if pinned:
+                fingerprint = identity_fingerprint(
+                    keys["identity_pub"], keys["signing_pub"]
+                )
+                if fingerprint != pinned:
+                    raise ValueError(
+                        f"verified fingerprint for user {uid} has changed"
+                    )
+
+        message_key = os.urandom(32)
+        uuid = b64(os.urandom(16))
+        plaintext = json.dumps(
+            {"content": content, "attachments": attachments or []},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        nonce, ciphertext = encrypt_server_payload(
+            message_key, plaintext, context, uuid
+        )
+        wrapped = {}
+        for uid in recipients:
+            pub = (
+                self.identity_pub if uid == self.db_user_id
+                else self.user_keys[uid]["identity_pub"]
+            )
+            wrapped[str(uid)] = wrap_message_key(
+                self.identity_priv, pub, message_key, self.db_user_id, uid
+            )
+        envelope = {
+            "v": 1,
+            "kind": kind,
+            "context": context,
+            "sender_id": self.db_user_id,
+            "identity_pub": b64(self.identity_pub),
+            "signing_pub": b64(self.signing_pub),
+            "uuid": uuid,
+            "nonce": b64(nonce),
+            "ct": b64(ciphertext),
+            "wrapped": wrapped,
+        }
+        envelope["signature"] = b64(
+            sign_server_envelope(self.signing_priv, envelope)
+        )
+        return envelope
+
+    def _e2e_envelope_ok(self, envelope: dict) -> bool:
+        try:
+            encoded = json.dumps(envelope, separators=(",", ":"))
+        except Exception:
+            self.ui_status("encrypted message could not be encoded")
+            return False
+        if self.max_attachment_bytes and len(encoded) > self.max_attachment_bytes:
+            self.ui_status(
+                f"encrypted message too large: {len(encoded)} bytes "
+                f"(server limit {self.max_attachment_bytes} bytes)"
+            )
+            return False
+        if len(encoded) + 2048 > MAX_PAYLOAD:
+            self.ui_status(
+                f"encrypted message too large for the protocol "
+                f"(~{MAX_PAYLOAD // (1024 * 1024)} MiB frame ceiling)"
+            )
+            return False
+        return True
+
+    def _decode_e2e_message(
+        self, msg: dict, expected_context: str | None = None
+    ) -> dict:
+        if not msg.get("is_e2e"):
+            return msg
+        raw = msg.get("content")
+        try:
+            envelope = json.loads(raw) if isinstance(raw, str) else raw
+            if not isinstance(envelope, dict):
+                raise ValueError("invalid envelope")
+            sender_id = int(envelope.get("sender_id", 0))
+            author = msg.get("author_id", msg.get("sender_id", sender_id))
+            if author and int(author) != sender_id:
+                raise ValueError("sender does not match author")
+            context = str(envelope.get("context", ""))
+            if expected_context and context != expected_context:
+                raise ValueError("wrong message context")
+
+            ident_pub = b64d(envelope["identity_pub"])
+            signing_pub = b64d(envelope["signing_pub"])
+            if sender_id == self.db_user_id:
+                if ident_pub != self.identity_pub or signing_pub != self.signing_pub:
+                    raise ValueError("own identity mismatch")
+
+            if not verify_server_envelope(signing_pub, envelope):
+                raise ValueError("bad envelope signature")
+
+            fingerprint = identity_fingerprint(ident_pub, signing_pub)
+            pinned = self.settings.verified_fingerprints.get(f"user:{sender_id}")
+            if pinned and pinned != fingerprint:
+                raise ValueError("pinned identity fingerprint changed")
+            cached = self.user_keys.get(sender_id)
+            if cached and (
+                cached["identity_pub"] != ident_pub
+                or cached["signing_pub"] != signing_pub
+            ):
+                self.ui_warning(
+                    f"E2E identity for user {sender_id} changed "
+                    f"(new fingerprint {fingerprint})"
+                )
+
+            self.user_keys[sender_id] = {
+                "identity_pub": ident_pub,
+                "signing_pub": signing_pub,
+            }
+            wrapped = envelope.get("wrapped", {}).get(str(self.db_user_id))
+            if not wrapped:
+                raise ValueError("message is not wrapped for this device")
+            message_key = unwrap_message_key(
+                self.identity_priv, ident_pub, wrapped, sender_id, self.db_user_id
+            )
+            plaintext = decrypt_server_payload(
+                message_key,
+                b64d(envelope["nonce"]),
+                b64d(envelope["ct"]),
+                context,
+                envelope["uuid"],
+            )
+            data = json.loads(plaintext.decode("utf-8"))
+            return {
+                **msg,
+                "content": data.get("content", ""),
+                "attachments": data.get("attachments", []),
+                "is_e2e": True,
+                "e2e_verified": True,
+                "e2e_sender": sender_id,
+            }
+        except Exception as exc:
+            return {
+                **msg,
+                "content": "[unable to decrypt]",
+                "attachments": [],
+                "is_e2e": True,
+                "e2e_error": str(exc),
+            }
+
+    def _attachment_size_ok(self, raw_size: int, label: str) -> bool:
+        """Check the server cap and the transport frame ceiling."""
+        encoded_size = ((raw_size + 2) // 3) * 4
+        if self.server_e2e and self.db_user_id:
+            # Server mode base64-encodes the attachment, encrypts the JSON
+            # plaintext, then base64-encodes the ciphertext in the envelope.
+            encoded_size = ((encoded_size + 2) // 3) * 4
+        if self.max_attachment_bytes > 0 and encoded_size > self.max_attachment_bytes:
+            self.ui_status(
+                f"{label} too large: ~{encoded_size} bytes on the wire "
+                f"(server limit {self.max_attachment_bytes} bytes)"
+            )
+            return False
+        # JSON envelope overhead must fit the protocol frame ceiling.
+        if encoded_size + 4096 > MAX_PAYLOAD:
+            self.ui_status(
+                f"{label} too large for the protocol frame ceiling "
+                f"(~{MAX_PAYLOAD // (1024 * 1024)} MiB)"
+            )
+            return False
+        return True
+
     async def send_image_channel(self, path: str) -> None:
-        """Send an image as an E2E-encrypted attachment in the current channel."""
+        """Send an image as an encrypted attachment in the current channel."""
         import base64 as _b64
         from pathlib import Path
         p = Path(path)
         if not p.is_file():
             self.ui_status(f"file not found: {path}")
             return
-        key = self._get_channel_key(self.current_channel_id)
-        if not key:
-            self.ui_status("channel encryption key not available — rejoin channel")
-            return
         try:
             from shared.image_share import load_and_convert
             meta, webp_bytes, preview = load_and_convert(path)
-            meta.name = p.name
-            # Encrypt the image data with channel key
-            encrypted_data = self._encrypt_with_key(key, webp_bytes)
-            content = f"[image: {meta.name} {meta.width}x{meta.height}]"
+            if not self._attachment_size_ok(len(webp_bytes), "image"):
+                return
+            content = f"[image: {meta.width}x{meta.height}]"
             attachment = {
                 "type": "image",
-                "name": p.name,
-                "data": _b64.b64encode(encrypted_data).decode(),
+                "name": "image.webp",
+                "data": _b64.b64encode(webp_bytes).decode(),
                 "mime": "image/webp",
                 "size": len(webp_bytes),
                 "width": meta.width,
                 "height": meta.height,
-                "encrypted": True,
+                "encrypted": False,
             }
             await self.send_message_send(
                 self.current_channel_id, content, attachments=[attachment],
@@ -615,33 +930,28 @@ class ChatClient:
             self.ui_status(f"image send failed: {exc}")
 
     async def send_file_channel(self, path: str) -> None:
-        """Send a file as an E2E-encrypted attachment in the current channel."""
+        """Send a file as an encrypted attachment in the current channel."""
         import base64 as _b64
+        import mimetypes
         from pathlib import Path
         p = Path(path)
         if not p.is_file():
             self.ui_status(f"file not found: {path}")
             return
-        key = self._get_channel_key(self.current_channel_id)
-        if not key:
-            self.ui_status("channel encryption key not available — rejoin channel")
+        file_size = p.stat().st_size
+        if not self._attachment_size_ok(file_size, "file"):
             return
         data = p.read_bytes()
-        if len(data) > 10 * 1024 * 1024:
-            self.ui_status("file too large (max 10 MB)")
-            return
-        # Encrypt the file data with channel key
-        encrypted_data = self._encrypt_with_key(key, data)
-        import mimetypes
         mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
-        content = f"[file: {p.name}]"
+        safe_name = neutral_filename(path, p.name)
+        content = f"[file: {safe_name}]"
         attachment = {
             "type": "file",
-            "name": p.name,
-            "data": _b64.b64encode(encrypted_data).decode(),
+            "name": safe_name,
+            "data": _b64.b64encode(data).decode(),
             "mime": mime,
             "size": len(data),
-            "encrypted": True,
+            "encrypted": False,
         }
         await self.send_message_send(
             self.current_channel_id, content, attachments=[attachment],
@@ -657,6 +967,27 @@ class ChatClient:
         await self._send_request(MsgType.MESSAGE_HISTORY, body)
 
     async def send_message_edit(self, message_id: int, content: str) -> None:
+        if self.server_e2e and self.db_user_id:
+            try:
+                recipients = self._channel_recipient_ids()
+                if not recipients:
+                    raise ValueError("member list is not loaded yet")
+                envelope = await self._build_server_envelope(
+                    "channel",
+                    f"channel:{self.current_channel_id}",
+                    recipients,
+                    content,
+                    None,
+                )
+                if not self._e2e_envelope_ok(envelope):
+                    return
+                await self._send_request(MsgType.MESSAGE_EDIT, {
+                    "message_id": message_id, "e2e": envelope,
+                })
+                return
+            except Exception as exc:
+                self.ui_status(f"encrypted edit not sent: {exc}")
+                return
         await self._send_request(MsgType.MESSAGE_EDIT, {
             "message_id": message_id, "content": content,
         })
@@ -697,6 +1028,23 @@ class ChatClient:
         await self._send_request(MsgType.THREAD_INFO, {"thread_id": thread_id})
 
     async def send_thread_message(self, thread_id: int, content: str) -> None:
+        if self.server_e2e and self.db_user_id:
+            try:
+                members = await self._ensure_thread_members(thread_id)
+                if not members:
+                    raise ValueError("thread member list is not available")
+                envelope = await self._build_server_envelope(
+                    "thread", f"thread:{thread_id}", members, content, None
+                )
+                if not self._e2e_envelope_ok(envelope):
+                    return
+                await self._send_request(MsgType.THREAD_MESSAGE_SEND, {
+                    "thread_id": thread_id, "e2e": envelope,
+                })
+                return
+            except Exception as exc:
+                self.ui_status(f"encrypted thread message not sent: {exc}")
+                return
         await self._send_request(MsgType.THREAD_MESSAGE_SEND, {
             "thread_id": thread_id, "content": content,
         })
@@ -724,6 +1072,24 @@ class ChatClient:
     # --- DM helpers -----------------------------------------------------------
 
     async def send_dm_send(self, recipient_id: int, content: str) -> None:
+        if self.server_e2e and self.db_user_id:
+            try:
+                envelope = await self._build_server_envelope(
+                    "dm",
+                    self._dm_context(self.db_user_id, recipient_id),
+                    [recipient_id],
+                    content,
+                    None,
+                )
+                if not self._e2e_envelope_ok(envelope):
+                    return
+                await self._send_request(MsgType.DM_SEND, {
+                    "recipient_id": recipient_id, "e2e": envelope,
+                })
+                return
+            except Exception as exc:
+                self.ui_status(f"encrypted DM not sent: {exc}")
+                return
         await self._send_request(MsgType.DM_SEND, {
             "recipient_id": recipient_id, "content": content,
         })
@@ -791,10 +1157,143 @@ class ChatClient:
 
     # --- Status helpers -------------------------------------------------------
 
-    def _fp(self, pub: bytes) -> str:
-        import hashlib
+    def _fp(self, identity_pub: bytes, signing_pub: bytes) -> str:
+        return identity_fingerprint(identity_pub, signing_pub)
 
-        return hashlib.sha256(pub).hexdigest()[:16]
+    def own_fingerprint(self) -> str:
+        return self._fp(self.identity_pub, self.signing_pub)
+
+    def export_identity_backup(self, path: str, passphrase: str) -> None:
+        """Write a passphrase-encrypted copy of this install's identity keys."""
+        export_identity_backup(
+            path, self.identity_priv, self.signing_priv, passphrase
+        )
+
+    async def restore_identity_backup(
+        self, path: str, passphrase: str, publish: bool = True
+    ) -> None:
+        """Replace this install's identity with an encrypted backup.
+
+        Restoring before connecting is safest: the restored key is then the
+        first key published for this session.  Restoring while connected
+        republishes immediately, but messages sent to the temporary key in the
+        meantime cannot be decrypted with the restored identity.
+        """
+        x_priv, e_priv = await asyncio.to_thread(
+            load_identity_backup, path, passphrase
+        )
+        target = (
+            Path(self.identity_path)
+            if self.identity_path
+            else config_dir() / "identity.json"
+        )
+        save_identity_file(target, x_priv, e_priv)
+        self.identity_path = str(target)
+        self.identity_priv = x_priv
+        self.signing_priv = e_priv
+        self.identity_pub = public_x25519(x_priv)
+        self.signing_pub = public_ed25519(e_priv)
+        self.identity_sig = sign_identity(self.signing_priv, self.identity_pub)
+        self.user_keys.pop(self.db_user_id, None)
+        # Existing room-mode sessions were derived from the old identity.
+        self.sessions.clear()
+        self._seen_sessions.clear()
+        self.eph_priv = None
+        self.eph_pub = b""
+        self.ui_status(f"identity restored: {self.own_fingerprint()}")
+        if publish and self.authenticated:
+            await self._send_request(MsgType.PUBLISH_KEYS, {
+                "identity_pub": b64(self.identity_pub),
+                "signing_pub": b64(self.signing_pub),
+                "identity_sig": b64(self.identity_sig),
+            })
+            self.ui_warning(
+                "published the restored identity; peers with a pinned fingerprint "
+                "may need to re-verify it"
+            )
+
+    def peer_fingerprints(self) -> list[dict]:
+        result = []
+        for uid in sorted(self.peer_identity):
+            signing = self.peer_signing.get(uid)
+            if not signing:
+                continue
+            result.append({
+                "user_id": uid,
+                "display": self.peer_display.get(uid, uid),
+                "fingerprint": self._fp(self.peer_identity[uid], signing),
+                "verified": uid in self.verified_peers,
+            })
+        return result
+
+    def mark_peer_verified(
+        self, user_id: str, fingerprint: str, verified: bool = True
+    ) -> None:
+        pinned = dict(self.settings.verified_fingerprints)
+        if verified:
+            pinned[user_id] = fingerprint
+            self.verified_peers.add(user_id)
+        else:
+            pinned.pop(user_id, None)
+            self.verified_peers.discard(user_id)
+        self.settings.verified_fingerprints = pinned
+        self.settings.save()
+
+    def server_fingerprints(self) -> list[dict]:
+        """Known server-mode member fingerprints for out-of-band checks."""
+        names = {}
+        for member in self.members:
+            try:
+                names[int(member.get("id", 0))] = member.get("username", "")
+            except (TypeError, ValueError):
+                pass
+        result = []
+        for uid, keys in sorted(self.user_keys.items()):
+            if uid == self.db_user_id:
+                continue
+            fingerprint = identity_fingerprint(
+                keys["identity_pub"], keys["signing_pub"]
+            )
+            result.append({
+                "user_id": uid,
+                "display": names.get(uid, str(uid)),
+                "fingerprint": fingerprint,
+                "verified": self.settings.verified_fingerprints.get(
+                    f"user:{uid}"
+                ) == fingerprint,
+            })
+        return result
+
+    def mark_user_verified(
+        self, user_id: int, fingerprint: str, verified: bool = True
+    ) -> None:
+        pinned = dict(self.settings.verified_fingerprints)
+        key = f"user:{int(user_id)}"
+        if verified:
+            pinned[key] = fingerprint
+        else:
+            pinned.pop(key, None)
+        self.settings.verified_fingerprints = pinned
+        self.settings.save()
+
+    def _key_exchange_body(self, peer_id: str) -> dict:
+        if self.eph_priv is None:
+            self.eph_priv, self.eph_pub = new_ephemeral()
+        return {
+            "from": self.user_id,
+            "to": peer_id,
+            "identity_pub": b64(self.identity_pub),
+            "signing_pub": b64(self.signing_pub),
+            "identity_sig": b64(self.identity_sig),
+            "ephemeral_pub": b64(self.eph_pub),
+            "ephemeral_sig": b64(sign_key_exchange(
+                self.signing_priv,
+                self.user_id,
+                peer_id,
+                self.identity_pub,
+                self.eph_pub,
+            )),
+        }
 
     def _i_am_initiator(self, peer_id: str, peer_pub: bytes) -> bool:
         # Deterministic: lower identity fingerprint initiates
@@ -806,41 +1305,23 @@ class ChatClient:
         if peer_id in self.sessions:
             return self.sessions[peer_id]
         peer_pub = self.peer_identity.get(peer_id)
-        if not peer_pub:
+        peer_sign = self.peer_signing.get(peer_id)
+        if not peer_pub or not peer_sign:
             return None
-        # Start key exchange if we don't have one in flight
-        if self.eph_priv is None:
-            self.eph_priv, self.eph_pub = new_ephemeral()
         await self._send(
-            pack_json(
-                MsgType.KEY_EXCHANGE,
-                {
-                    "from": self.user_id,
-                    "to": peer_id,  # advisory; room-broadcast
-                    "identity_pub": b64(self.identity_pub),
-                    "ephemeral_pub": b64(self.eph_pub),
-                },
-            )
+            pack_json(MsgType.KEY_EXCHANGE, self._key_exchange_body(peer_id))
         )
         return None
 
     async def _complete_session(self, peer_id: str, peer_eph: bytes) -> None:
         peer_pub = self.peer_identity.get(peer_id)
-        if not peer_pub:
+        peer_sign = self.peer_signing.get(peer_id)
+        if not peer_pub or not peer_sign:
             return
         if self.eph_priv is None:
-            self.eph_priv, self.eph_pub = new_ephemeral()
-            # send our eph so peer can finish too
+            # Send our ephemeral so the peer can finish too.
             await self._send(
-                pack_json(
-                    MsgType.KEY_EXCHANGE,
-                    {
-                        "from": self.user_id,
-                        "to": peer_id,
-                        "identity_pub": b64(self.identity_pub),
-                        "ephemeral_pub": b64(self.eph_pub),
-                    },
-                )
+                pack_json(MsgType.KEY_EXCHANGE, self._key_exchange_body(peer_id))
             )
         initiator = self._i_am_initiator(peer_id, peer_pub)
         try:
@@ -859,7 +1340,7 @@ class ChatClient:
             self._seen_sessions.add(peer_id)
             self.ui_sys(
                 f"E2E session established with {self.peer_display.get(peer_id, peer_id)} "
-                f"[{self._fp(peer_pub)}] initiator={initiator}"
+                f"[{self._fp(peer_pub, peer_sign)}] initiator={initiator}"
             )
 
     async def _encrypt_to_all(self, msg_type: MsgType, plaintext: bytes, meta: dict | None = None) -> None:
@@ -902,8 +1383,11 @@ class ChatClient:
         # private as well.
         meta.name = "image.webp"
         payload = pack_image_payload(meta, webp_bytes, preview)
-        if len(payload) > 1 << 20:
-            self.ui_status(f"image too large after WebP ({len(payload)} bytes)")
+        if len(payload) > MAX_PAYLOAD // 2:
+            self.ui_status(
+                f"image too large after WebP ({len(payload)} bytes; "
+                f"frame ceiling ~{MAX_PAYLOAD // (1024 * 1024)} MiB)"
+            )
             return
         await self._encrypt_to_all(MsgType.IMAGE, payload)
         size_kb = meta.webp_size / 1024
@@ -1264,7 +1748,6 @@ class ChatClient:
         if not self.video:
             return
         self.video.stop_screen()
-        self._frame_lines = 0
         self.ui_sys("screen OFF")
         self.screen_active_peers.pop(self.user_id, None)
         if self.on_streaming_update:
@@ -1308,6 +1791,7 @@ class ChatClient:
     async def _on_packet(self, pkt: Packet) -> None:
         if pkt.type == MsgType.WELCOME:
             body = unpack_json(pkt.payload)
+            self.max_attachment_bytes = int(body.get("max_attachment_bytes", 0) or 0)
             for p in body.get("peers", []):
                 await self._register_peer(p)
             self.ui_sys(f"room peers: {len(body.get('peers', []))}")
@@ -1323,6 +1807,7 @@ class ChatClient:
             uid = body.get("user_id", "")
             self.sessions.pop(uid, None)
             self.peer_identity.pop(uid, None)
+            self.peer_signing.pop(uid, None)
             self.voice_active_peers.pop(uid, None)
             self.screen_active_peers.pop(uid, None)
             self.camera_active_peers.pop(uid, None)
@@ -1337,16 +1822,31 @@ class ChatClient:
         if pkt.type == MsgType.KEY_EXCHANGE:
             body = unpack_json(pkt.payload)
             src = body.get("from", "")
-            if src == self.user_id:
+            if src == self.user_id or body.get("to") != self.user_id:
                 return
-            if body.get("to") not in (None, "", self.user_id):
+            known_ident = self.peer_identity.get(src)
+            known_signing = self.peer_signing.get(src)
+            if not known_ident or not known_signing:
                 return
             try:
                 ident = b64d(body["identity_pub"])
+                signing = b64d(body["signing_pub"])
+                identity_sig = b64d(body["identity_sig"])
                 eph = b64d(body["ephemeral_pub"])
+                eph_sig = b64d(body["ephemeral_sig"])
             except Exception:
                 return
-            self.peer_identity[src] = ident
+            if ident != known_ident or signing != known_signing:
+                self.ui_warning(f"rejected key exchange from {src}: identity mismatch")
+                return
+            if not verify_identity(signing, ident, identity_sig):
+                self.ui_warning(f"rejected key exchange from {src}: bad identity signature")
+                return
+            if not verify_key_exchange(
+                signing, src, self.user_id, ident, eph, eph_sig
+            ):
+                self.ui_warning(f"rejected key exchange from {src}: bad ephemeral signature")
+                return
             await self._complete_session(src, eph)
             return
         if pkt.type in (MsgType.CHAT, MsgType.VOICE, MsgType.VIDEO, MsgType.IMAGE, MsgType.FILE, MsgType.CONTROL):
@@ -1361,6 +1861,14 @@ class ChatClient:
                 self.authenticated = True
                 self.auth_token = body.get("token", "")
                 self.db_user_id = body.get("user_id", 0)
+                self.max_attachment_bytes = int(
+                    body.get("max_attachment_bytes", 0) or 0
+                )
+                await self._send_request(MsgType.PUBLISH_KEYS, {
+                    "identity_pub": b64(self.identity_pub),
+                    "signing_pub": b64(self.signing_pub),
+                    "identity_sig": b64(self.identity_sig),
+                })
                 self.ui_sys(f"authenticated as {body.get('username', '?')} (id={self.db_user_id})")
                 if self.on_auth_success:
                     self.on_auth_success(body)
@@ -1398,7 +1906,13 @@ class ChatClient:
         if pkt.type == MsgType.MSG_PINNED_LIST:
             body = unpack_json(pkt.payload)
             if body.get("success"):
-                messages = body.get("messages", [])
+                messages = [
+                    self._decode_e2e_message(
+                        message,
+                        expected_context=f"channel:{body.get('channel_id', 0)}",
+                    )
+                    for message in body.get("messages", [])
+                ]
                 if messages:
                     self.ui_sys(f"pinned messages ({len(messages)}):")
                     for msg in messages:
@@ -1649,6 +2163,10 @@ class ChatClient:
             body = unpack_json(pkt.payload)
             if body.get("success"):
                 msg = body.get("message", {})
+                msg = self._decode_e2e_message(
+                    msg,
+                    expected_context=f"channel:{msg.get('channel_id', self.current_channel_id)}",
+                )
                 if not msg.get("username"):
                     msg["username"] = body.get("username", f"user:{msg.get('author_id', '?')}")
                 content = msg.get("content", "")
@@ -1666,11 +2184,22 @@ class ChatClient:
                     who = body.get("username", f"user:{msg.get('author_id', '?')}")
                 if content:
                     self.ui_chat(who, content, mentioned=mentioned)
+            else:
+                self.ui_status(
+                    f"Message not sent: {body.get('error', 'unknown')}"
+                )
             return
 
         if pkt.type == MsgType.MESSAGE_HISTORY:
             body = unpack_json(pkt.payload)
             messages = body.get("messages", [])
+            messages = [
+                self._decode_e2e_message(
+                    message,
+                    expected_context=f"channel:{message.get('channel_id', body.get('channel_id', 0))}",
+                )
+                for message in messages
+            ]
             self.ui_sys(f"loaded {len(messages)} messages")
             if self.on_messages_updated:
                 self.on_messages_updated(messages)
@@ -1725,6 +2254,19 @@ class ChatClient:
             if body.get("success"):
                 thread = body.get("thread", {})
                 members = thread.get("members", [])
+                try:
+                    tids = [int(m) for m in members]
+                except (TypeError, ValueError):
+                    tids = []
+                try:
+                    thread_id = int(thread.get("id", body.get("thread_id", 0)) or 0)
+                except (TypeError, ValueError):
+                    thread_id = 0
+                if thread_id:
+                    self._thread_members[thread_id] = tids
+                    for fut in self._thread_member_waiters.pop(thread_id, []):
+                        if not fut.done():
+                            fut.set_result(tids)
                 self.ui_sys(f"thread #{thread.get('id')}: {thread.get('name')} ({len(members)} members)")
             return
 
@@ -1732,6 +2274,10 @@ class ChatClient:
             body = unpack_json(pkt.payload)
             if body.get("success"):
                 msg = body.get("message", {})
+                msg = self._decode_e2e_message(
+                    msg,
+                    expected_context=f"thread:{msg.get('thread_id', 0)}",
+                )
                 username = msg.get("username", f"user:{msg.get('author_id', '?')}")
                 content = msg.get("content", "")
                 thread_id = msg.get("thread_id", 0)
@@ -1742,6 +2288,13 @@ class ChatClient:
         if pkt.type == MsgType.THREAD_MESSAGE_HISTORY:
             body = unpack_json(pkt.payload)
             messages = body.get("messages", [])
+            messages = [
+                self._decode_e2e_message(
+                    message,
+                    expected_context=f"thread:{message.get('thread_id', 0)}",
+                )
+                for message in messages
+            ]
             self.ui_sys(f"loaded {len(messages)} thread messages")
             return
 
@@ -1761,6 +2314,12 @@ class ChatClient:
             body = unpack_json(pkt.payload)
             if body.get("success"):
                 dm = body.get("dm", {})
+                dm = self._decode_e2e_message(
+                    dm,
+                    expected_context=self._dm_context(
+                        dm.get("sender_id", 0), dm.get("recipient_id", 0)
+                    ),
+                )
                 if dm.get("sender_id") == self.db_user_id:
                     dm.setdefault("username", self.display)
                     self.ui_sys(f"DM sent to user {dm.get('recipient_id')}")
@@ -1782,6 +2341,15 @@ class ChatClient:
         if pkt.type == MsgType.DM_HISTORY:
             body = unpack_json(pkt.payload)
             messages = body.get("messages", [])
+            messages = [
+                self._decode_e2e_message(
+                    message,
+                    expected_context=self._dm_context(
+                        message.get("sender_id", 0), message.get("recipient_id", 0)
+                    ),
+                )
+                for message in messages
+            ]
             self.ui_sys(f"loaded {len(messages)} DMs")
             if self.on_dm_updated:
                 self.on_dm_updated(messages)
@@ -1790,6 +2358,20 @@ class ChatClient:
         if pkt.type == MsgType.DM_LIST:
             body = unpack_json(pkt.payload)
             conversations = body.get("conversations", [])
+            for conversation in conversations:
+                if conversation.get("last_message_e2e"):
+                    other = int(conversation.get("other_user_id", 0) or 0)
+                    decoded = self._decode_e2e_message(
+                        {
+                            "content": conversation.get("last_message", ""),
+                            "is_e2e": 1,
+                        },
+                        expected_context=self._dm_context(self.db_user_id, other),
+                    )
+                    conversation["last_message"] = decoded.get(
+                        "content", "[encrypted]"
+                    )
+                    conversation["last_message_e2e"] = False
             self._dm_conversations = conversations
             self.ui_sys(f"DM conversations: {len(conversations)}")
             self.dm_unread_total = sum(
@@ -1864,9 +2446,48 @@ class ChatClient:
         if pkt.type == MsgType.MEMBER_LIST:
             body = unpack_json(pkt.payload)
             self.members = body.get("members", [])
+            for member in self.members:
+                ident = member.get("identity_pub")
+                signing = member.get("signing_pub")
+                if not ident or not signing:
+                    continue
+                try:
+                    uid = int(member.get("id", 0))
+                    self.user_keys[uid] = {
+                        "identity_pub": b64d(ident),
+                        "signing_pub": b64d(signing),
+                    }
+                    self._key_fetched[uid] = time.time()
+                except Exception:
+                    pass
             self.ui_sys(f"members: {len(self.members)}")
             if self.on_members_updated:
                 self.on_members_updated()
+            return
+
+        if pkt.type == MsgType.PUBLISH_KEYS:
+            body = unpack_json(pkt.payload)
+            if not body.get("success"):
+                self.ui_warning(
+                    f"could not publish E2E keys: {body.get('error', 'unknown')}"
+                )
+            return
+
+        if pkt.type == MsgType.USER_KEYS:
+            body = unpack_json(pkt.payload)
+            for uid_str, key in body.get("keys", {}).items():
+                try:
+                    uid = int(uid_str)
+                    self.user_keys[uid] = {
+                        "identity_pub": b64d(key["identity_pub"]),
+                        "signing_pub": b64d(key["signing_pub"]),
+                    }
+                    self._key_fetched[uid] = time.time()
+                except Exception:
+                    continue
+                for fut in self._key_waiters.pop(uid, []):
+                    if not fut.done():
+                        fut.set_result(True)
             return
 
         if pkt.type in (MsgType.MEMBER_KICK, MsgType.MEMBER_BAN):
@@ -1894,26 +2515,33 @@ class ChatClient:
             return
         try:
             ident = b64d(p["identity_pub"])
+            signing = b64d(p["signing_pub"])
+            identity_sig = b64d(p["identity_sig"])
         except Exception:
+            self.ui_warning(f"rejected peer {uid}: missing identity bundle")
             return
+
+        if not verify_identity(signing, ident, identity_sig):
+            self.ui_warning(f"rejected peer {uid}: invalid identity signature")
+            return
+        if uid in self.peer_identity and self.peer_identity[uid] != ident:
+            self.ui_warning(f"rejected peer {uid}: identity key changed")
+            return
+        if uid in self.peer_signing and self.peer_signing[uid] != signing:
+            self.ui_warning(f"rejected peer {uid}: signing key changed")
+            return
+
         self.peer_identity[uid] = ident
+        self.peer_signing[uid] = signing
         self.peer_display[uid] = p.get("display", uid)
-        self.ui_sys(
-            f"peer {self.peer_display[uid]} joined  fp={self._fp(ident)}"
-        )
-        # Kick off key exchange
-        if self.eph_priv is None:
-            self.eph_priv, self.eph_pub = new_ephemeral()
+        fp = self._fp(ident, signing)
+        if self.settings.verified_fingerprints.get(uid) == fp:
+            self.verified_peers.add(uid)
+        else:
+            self.verified_peers.discard(uid)
+        self.ui_sys(f"peer {self.peer_display[uid]} joined  fp={fp}")
         await self._send(
-            pack_json(
-                MsgType.KEY_EXCHANGE,
-                {
-                    "from": self.user_id,
-                    "to": uid,
-                    "identity_pub": b64(self.identity_pub),
-                    "ephemeral_pub": b64(self.eph_pub),
-                },
-            )
+            pack_json(MsgType.KEY_EXCHANGE, self._key_exchange_body(uid))
         )
         # Notify new peer of our voice status
         if self.voice_is_active:
@@ -1975,19 +2603,6 @@ class ChatClient:
                             jpg = self._gui_sized_jpeg(_b64.b64decode(fr.img_b64))
                             self._gui_queue.put(("ui_video_jpeg", (jpg, src, sender), {}))
                             self._emit_remote_video_frame(jpg, src, sender)
-                    # Show screen frames in terminal only when Canvas viewer has never been active
-                    if src == "screen" and self.auto_show_screen:
-                        from client.web_viewer import _viewer_ever_active
-                        if not _viewer_ever_active:
-                            meta = eng._latest_meta.get(key, {})
-                            seq = int(meta.get("seq", 0))
-                            last = self._last_shown_seq.get(key, -1)
-                            if seq - last >= max(1, eng.screen_fps):
-                                self._last_shown_seq[key] = seq
-                                view = eng.get_remote_view("screen", sender=msg_sender)
-                                if view:
-                                    who = self.peer_display.get(sender, sender)
-                                    self.ui_video_frame(view, label=f"Labhair-liom screen from {who}")
                 except Exception:
                     # Android / headless: VideoEngine unavailable — decode Labhair-liom directly
                     from shared.labhair_liom import LabhairLiomDecoder
@@ -2065,557 +2680,7 @@ class ChatClient:
             else:
                 self.ui_sys(f"{who} stopped sharing {media}")
 
-    # --- stdin commands ------------------------------------------------------
-
-    async def input_loop(self) -> None:
-        if self._gui_mode:
-            return  # GUI handles input directly
-        # Run blocking stdin in a thread
-        while not self._stop.is_set():
-            line = await asyncio.to_thread(sys.stdin.readline)
-            if line == "":
-                self._stop.set()
-                break
-            line = line.rstrip("\n")
-            if not line:
-                continue
-            if line.startswith("/"):
-                await self._command(line)
-            else:
-                await self.send_chat(line)
-
-    async def _command(self, line: str) -> None:
-        parts = line.split()
-        cmd = parts[0].lower()
-        arg = parts[1].lower() if len(parts) > 1 else ""
-
-        if cmd in ("/quit", "/exit", "/q"):
-            self._stop.set()
-            return
-        if cmd == "/help":
-            self.ui_sys("available commands:")
-            self.ui_sys("  /voice on|off|listen        — toggle voice chat")
-            self.ui_sys("  /video on|off               — toggle camera")
-            self.ui_sys("  /screen on|off [mode] [px]  — toggle screen share")
-            self.ui_sys("  /screen show on|off         — toggle remote screen in terminal")
-            self.ui_sys("  /show [camera|screen]       — show latest remote frame")
-            self.ui_sys("  /monitor N                 — set screen capture monitor")
-            self.ui_sys("  /monitors                  — list available monitors")
-            self.ui_sys("  /region L T W H | clear     — set screen capture region")
-            self.ui_sys("  /peers                     — list connected peers")
-            self.ui_sys("  /devices                   — list audio devices")
-            self.ui_sys("  /admin-auth [display]      — request admin auth from relay operator")
-            self.ui_sys("  /server join|leave <id>    — join or leave a server")
-            self.ui_sys("  /invite create|join|list|delete — manage server invites")
-            self.ui_sys("  /profile view|set          — view or update user profile")
-            self.ui_sys("  /pin list|pin|unpin        — manage pinned messages")
-            self.ui_sys("  /mic N                     — set mic input device")
-            self.ui_sys("  /speaker N                 — set speaker output device")
-            self.ui_sys("  /viewer [off]              — toggle browser canvas viewer")
-            self.ui_sys("  /sendimage <path>          — send an image")
-            self.ui_sys("  /sendfile <path>           — send a file")
-            self.ui_sys("  /images                    — list received images")
-            self.ui_sys("  /files                     — list received files")
-            self.ui_sys("  /download <id>             — re-save a received image")
-            self.ui_sys("  /quit                      — disconnect and exit")
-            return
-        if cmd == "/admin-auth":
-            display = parts[1] if len(parts) > 1 else ""
-            await self.send_admin_auth_request(display)
-            return
-        if cmd == "/server":
-            if arg == "join" and len(parts) > 2:
-                await self.send_server_join(int(parts[2]))
-            elif arg == "leave" and len(parts) > 2:
-                await self.send_server_leave(int(parts[2]))
-            else:
-                self.ui_status("usage: /server join <id> | /server leave <id>")
-            return
-        if cmd == "/invite":
-            subcmd = arg
-            if subcmd == "create" and len(parts) > 2:
-                server_id = int(parts[2]) if parts[2].isdigit() else self.current_server_id
-                max_uses = int(parts[3]) if len(parts) > 3 else 0
-                if not server_id:
-                    self.ui_status("usage: /invite create [server_id] [max_uses]")
-                    return
-                await self.send_invite_create(server_id, max_uses=max_uses)
-            elif subcmd == "join" and len(parts) > 2:
-                await self.send_invite_join(parts[2])
-            elif subcmd == "list":
-                server_id = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else self.current_server_id
-                if not server_id:
-                    self.ui_status("usage: /invite list [server_id]")
-                    return
-                await self.send_invite_list(server_id)
-            elif subcmd == "delete" and len(parts) > 2:
-                server_id = int(parts[3]) if len(parts) > 3 else self.current_server_id
-                if not server_id:
-                    self.ui_status("usage: /invite delete <invite_id> [server_id]")
-                    return
-                await self.send_invite_delete(int(parts[2]), server_id)
-            else:
-                self.ui_status("usage: /invite create [server_id] [max_uses] | /invite join <code> | /invite list [server_id] | /invite delete <id> [server_id]")
-            return
-        if cmd == "/profile":
-            subcmd = arg
-            if subcmd == "set" and len(parts) > 2:
-                field = parts[2].lower()
-                value = " ".join(parts[3:])
-                if field == "bio":
-                    await self.send_profile_update(bio=value)
-                elif field == "status":
-                    await self.send_profile_update(custom_status=value)
-                elif field == "avatar":
-                    await self.send_profile_update(avatar_path=value)
-                elif field == "avatar_url":
-                    await self.send_profile_update(avatar_url=value)
-                else:
-                    self.ui_status("usage: /profile set bio|status|avatar|avatar_url <value>")
-            elif subcmd == "view":
-                uid = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
-                await self.send_profile_get(uid)
-            elif subcmd == "avatar":
-                uid = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
-                await self.send_avatar_get(uid)
-            else:
-                self.ui_status("usage: /profile view [user_id] | /profile set bio|status|avatar <value> | /profile avatar [user_id]")
-            return
-        if cmd == "/pin":
-            if arg == "list":
-                await self.send_pinned_list(self.current_channel_id)
-            elif arg == "pin":
-                mid = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
-                if not mid:
-                    self.ui_status("usage: /pin pin <message_id>")
-                else:
-                    await self.send_msg_pin(mid)
-            elif arg == "unpin":
-                mid = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
-                if not mid:
-                    self.ui_status("usage: /pin unpin <message_id>")
-                else:
-                    await self.send_msg_unpin(mid)
-            else:
-                self.ui_status("usage: /pin list | /pin pin <message_id> | /pin unpin <message_id>")
-            return
-        if cmd == "/voice":
-            if arg in ("on", "1", "start"):
-                self.start_voice()
-            elif arg in ("off", "0", "stop"):
-                self.stop_voice()
-            elif arg in ("listen", "rx", "only"):
-                self.start_voice(listen_only=True)
-            else:
-                self.ui_status("usage: /voice on|off|listen")
-            return
-        if cmd == "/video":
-            if arg in ("on", "1", "start", "camera"):
-                self.start_video()
-            elif arg in ("off", "0", "stop"):
-                self.stop_video()
-            else:
-                self.ui_status("usage: /video on|off  (camera track)")
-            return
-        if cmd in ("/screen", "/screenshare", "/share"):
-            if arg in ("on", "1", "start"):
-                # Parse additional arguments: /screen on [mode] [pixel]
-                mode = int(parts[2]) if len(parts) > 2 else 5
-                pixel = parts[3].lower() not in ("off", "false", "0") if len(parts) > 3 else (mode == 5)
-
-                # 1. Store them in the correct variables
-                self.mode = mode
-                self.pixel = pixel
-
-                # 2. If the video engine is already running, update it instantly
-                if self.video:
-                    self.video.mode = self.mode
-                    self.video.pixel = self.pixel
-
-                self.start_screen()
-            elif arg in ("off", "0", "stop"):
-                self.stop_screen()
-            elif parts[1].lower() == "show" if len(parts) > 1 else False:
-                sub = parts[2].lower() if len(parts) > 2 else ""
-                if sub in ("on", "1", "true"):
-                    self.auto_show_screen = True
-                    self.ui_status("terminal screen display ON")
-                elif sub in ("off", "0", "false"):
-                    self.auto_show_screen = False
-                    self.ui_status("terminal screen display OFF")
-                else:
-                    self.ui_status(f"terminal screen display: {'ON' if self.auto_show_screen else 'OFF'}")
-            else:
-                self.ui_status("usage: /screen on|off [mode] [pixel]  |  /screen show on|off")
-            return
-        if cmd in ("/video-show", "/show"):
-            which = arg if arg in ("camera", "screen", "video") else (
-                parts[1].lower() if len(parts) > 1 else "screen"
-            )
-            if which not in ("camera", "screen", "video"):
-                which = "screen"
-            eng = self._ensure_video_engine()
-            view = eng.get_remote_view(which)
-            if view:
-                self.ui_video_frame(view, label=f"Labhair-liom {which}")
-            else:
-                avail = eng.remote_sources()
-                self.ui_status(
-                    f"no remote {which} frame yet"
-                    + (f" (have: {', '.join(avail)})" if avail else "")
-                )
-            return
-        if cmd == "/monitor":
-            if len(parts) < 2:
-                self.ui_status("usage: /monitor <index>  (see /monitors)")
-                return
-            try:
-                idx = int(parts[1])
-            except ValueError:
-                self.ui_status("monitor index must be int")
-                return
-            self.monitor = idx
-            eng = self._ensure_video_engine()
-            eng.set_monitor(idx)
-            self.ui_sys(f"screen capture monitor → {idx}")
-            return
-        if cmd == "/region":
-            if len(parts) == 2 and parts[1].lower() in ("clear", "off", "full"):
-                eng = self._ensure_video_engine()
-                eng.clear_region()
-                self.ui_sys("screen region cleared (full monitor)")
-                return
-            if len(parts) < 5:
-                self.ui_status("usage: /region <left> <top> <width> <height>  |  /region clear")
-                return
-            try:
-                left, top, width, height = map(int, parts[1:5])
-            except ValueError:
-                self.ui_status("region values must be integers")
-                return
-            eng = self._ensure_video_engine()
-            try:
-                eng.set_region(left, top, width, height)
-            except ValueError as exc:
-                self.ui_status(str(exc))
-                return
-            self.ui_sys(f"screen region → {left},{top} {width}x{height}")
-            return
-        if cmd == "/monitors":
-            from client.video_io import list_monitors, backend_status
-            try:
-                mons = list_monitors()
-            except Exception as exc:
-                self.ui_status(f"cannot list monitors: {exc}")
-                return
-            for m in mons:
-                prim = " (primary)" if m.get("primary") else ""
-                self.ui(
-                    f"  [{m['index']}] {m.get('label', '?')}  "
-                    f"{m['width']}x{m['height']} @ {m['left']},{m['top']}{prim}"
-                )
-            self.ui_sys(backend_status())
-            return
-        if cmd == "/peers":
-            if not self.peer_identity:
-                self.ui_status("no peers")
-                return
-            for uid, pub in self.peer_identity.items():
-                ok = "E2E" if uid in self.sessions else "no-session"
-                voice = " VOICE" if self.voice_active_peers.get(uid) else ""
-                self.ui(f"  {self.peer_display.get(uid, uid)}  {ok}{voice}  fp={self._fp(pub)}")
-            return
-        if cmd == "/devices":
-            from client.audio_io import list_devices
-            self.ui(list_devices())
-            return
-        if cmd == "/viewer":
-            from client.web_viewer import start_viewer, stop_viewer
-            if arg in ("off", "0", "stop"):
-                stop_viewer()
-                self.ui_sys("canvas viewer stopped")
-            else:
-                try:
-                    port = start_viewer()
-                except Exception as exc:
-                    self.ui_status(f"viewer failed: {exc}")
-                    return
-                self.ui_sys(f"canvas viewer open at http://127.0.0.1:{port}")
-            return
-        if cmd == "/mic":
-            if arg in ("list", ""):
-                from client.audio_io import list_devices
-                self.ui(list_devices())
-                return
-            try:
-                idx = int(arg)
-            except ValueError:
-                self.ui_status("usage: /mic <device-index>  (see /devices)")
-                return
-            self._input_device = idx
-            self.settings.input_device = idx
-            self.settings.save()
-            was_running = self.voice is not None
-            if was_running:
-                self.stop_voice()
-            if was_running:
-                self.start_voice()
-            else:
-                self.ui_sys(f"mic input set to device {idx}")
-            return
-        if cmd in ("/speaker", "/spk"):
-            if arg in ("list", ""):
-                from client.audio_io import list_devices
-                self.ui(list_devices())
-                return
-            try:
-                idx = int(arg)
-            except ValueError:
-                self.ui_status("usage: /speaker <device-index>  (see /devices)")
-                return
-            self._output_device = idx
-            self.settings.output_device = idx
-            self.settings.save()
-            was_running = self.voice is not None
-            if was_running:
-                self.stop_voice()
-            if was_running:
-                self.start_voice()
-            else:
-                self.ui_sys(f"speaker output set to device {idx}")
-            return
-        if cmd == "/settings":
-            if arg == "test":
-                self._play_notification_sound()
-                self.ui_sys("notification sound played")
-            elif arg in ("on", "1", "enable"):
-                self.settings.notification_sound = True
-                self.settings.save()
-                self.ui_sys("notification sounds ON")
-            elif arg in ("off", "0", "disable"):
-                self.settings.notification_sound = False
-                self.settings.save()
-                self.ui_sys("notification sounds OFF")
-            elif arg == "volume":
-                vol = parts[2] if len(parts) > 2 else ""
-                if vol:
-                    try:
-                        self.settings.notification_volume = float(vol)
-                        self.settings.save()
-                        self.ui_sys(f"notification volume: {self.settings.notification_volume:.0%}")
-                    except ValueError:
-                        self.ui_status("usage: /settings volume <0.0-1.0>")
-                else:
-                    self.ui_sys(f"notification volume: {self.settings.notification_volume:.0%}")
-            elif arg == "dm":
-                sub = parts[2] if len(parts) > 2 else ""
-                if sub in ("on", "1"):
-                    self.settings.notification_dm_sound = True
-                    self.settings.save()
-                    self.ui_sys("DM notification sounds ON")
-                elif sub in ("off", "0"):
-                    self.settings.notification_dm_sound = False
-                    self.settings.save()
-                    self.ui_sys("DM notification sounds OFF")
-                else:
-                    self.ui_sys(f"DM notification: {'ON' if self.settings.notification_dm_sound else 'OFF'}")
-            else:
-                self.ui_sys(f"notifications: {'ON' if self.settings.notification_sound else 'OFF'}")
-                self.ui_sys(f"DM notifications: {'ON' if self.settings.notification_dm_sound else 'OFF'}")
-                self.ui_sys(f"notification volume: {self.settings.notification_volume:.0%}")
-                self.ui_sys(f"mic device: {self._input_device or 'default'}")
-                self.ui_sys(f"speaker device: {self._output_device or 'default'}")
-                self.ui_sys("usage: /settings [on|off|test|volume <0-1>|dm on|off]")
-            return
-        if cmd in ("/sendimage", "/image", "/img"):
-            if len(parts) < 2:
-                self.ui_status("usage: /sendimage <path>")
-                return
-            path = " ".join(parts[1:])
-            await self.send_image(path)
-            return
-        if cmd in ("/sendfile", "/file"):
-            if len(parts) < 2:
-                self.ui_status("usage: /sendfile <path>")
-                return
-            path = " ".join(parts[1:])
-            from shared.privacy import inspect_file
-            report = inspect_file(path)
-            if report.warning:
-                self.ui_warning(report.warning)
-                answer = input("Send anyway? Identifying metadata will NOT be stripped [y/N]: ").strip().lower()
-                if answer not in ("y", "yes"):
-                    self.ui_status("send cancelled")
-                    return
-                self.ui_warning("IDENTIFYING METADATA NOT STRIPPED — file sent as selected.")
-                await self.send_file(path, allow_unsanitized=True)
-            else:
-                await self.send_file(path)
-            return
-        if cmd == "/download":
-            if len(parts) < 2:
-                self.ui_status("usage: /download <id>  (see /images or /files for IDs)")
-                return
-            dl_id = parts[1]
-            if dl_id in self._received_images:
-                meta, webp_bytes, preview = self._received_images[dl_id]
-                saved = save_received_image(meta, webp_bytes)
-                self.ui_sys(f"saved {meta.name} → {saved}")
-            elif dl_id in self._received_files:
-                meta, file_bytes = self._received_files[dl_id]
-                saved = save_received_file(meta, file_bytes)
-                self.ui_sys(f"saved {meta.name} → {saved}")
-            else:
-                self.ui_status(f"unknown id: {dl_id}  (try /images or /files)")
-            return
-        if cmd == "/images":
-            if not self._received_images:
-                self.ui_status("no images received yet")
-                return
-            for img_id, (meta, webp, _) in self._received_images.items():
-                size_kb = meta.webp_size / 1024
-                self.ui(
-                    f"  [{img_id}] {meta.name}  {meta.width}x{meta.height}  "
-                    f"WebP {size_kb:.1f} KB"
-                )
-            self.ui_sys("use /download <id> to save, or /preview <id> to show again")
-            return
-        if cmd == "/files":
-            if not self._received_files:
-                self.ui_status("no files received yet")
-                return
-            for fid, (meta, _) in self._received_files.items():
-                size_kb = meta.size / 1024
-                self.ui(
-                    f"  [{fid}] {meta.name}  {meta.mime_type}  {size_kb:.1f} KB"
-                )
-            self.ui_sys("use /download <id> to save")
-            return
-        if cmd == "/preview":
-            if len(parts) < 2:
-                self.ui_status("usage: /preview <image-id>")
-                return
-            img_id = parts[1]
-            if img_id not in self._received_images:
-                self.ui_status(f"unknown image id: {img_id}")
-                return
-            meta, webp_bytes, preview = self._received_images[img_id]
-            if not preview:
-                self.ui_status("no preview available for this image")
-                return
-            self.ui(format_image_preview(meta, preview, "cached"))
-            return
-        if cmd == "/edit":
-            if len(parts) < 3:
-                self.ui_status("usage: /edit <message_id> <new content>")
-                return
-            try:
-                msg_id = int(parts[1])
-            except ValueError:
-                self.ui_status("message_id must be a number")
-                return
-            content = " ".join(parts[2:])
-            await self.send_message_edit(msg_id, content)
-            return
-        if cmd == "/delete":
-            if len(parts) < 2:
-                self.ui_status("usage: /delete <message_id>")
-                return
-            try:
-                msg_id = int(parts[1])
-            except ValueError:
-                self.ui_status("message_id must be a number")
-                return
-            await self.send_message_delete(msg_id)
-            return
-        if cmd == "/react":
-            if len(parts) < 3:
-                self.ui_status("usage: /react <message_id> <emoji>")
-                return
-            try:
-                msg_id = int(parts[1])
-            except ValueError:
-                self.ui_status("message_id must be a number")
-                return
-            emoji = parts[2]
-            await self.send_reaction_add(msg_id, emoji)
-            return
-        if cmd == "/unreact":
-            if len(parts) < 3:
-                self.ui_status("usage: /unreact <message_id> <emoji>")
-                return
-            try:
-                msg_id = int(parts[1])
-            except ValueError:
-                self.ui_status("message_id must be a number")
-                return
-            emoji = parts[2]
-            await self.send_reaction_remove(msg_id, emoji)
-            return
-        if cmd == "/search":
-            if len(parts) < 2:
-                self.ui_status("usage: /search <query> [--channel <id>] [--server <id>]")
-                return
-            query_parts = parts[1:]
-            ch_id = None
-            srv_id = None
-            i = 0
-            while i < len(query_parts):
-                if query_parts[i] == "--channel" and i + 1 < len(query_parts):
-                    ch_id = int(query_parts[i + 1])
-                    i += 2
-                elif query_parts[i] == "--server" and i + 1 < len(query_parts):
-                    srv_id = int(query_parts[i + 1])
-                    i += 2
-                else:
-                    i += 1
-            query = " ".join(p for p in query_parts if not p.startswith("--"))
-            if not query:
-                self.ui_status("usage: /search <query>")
-                return
-            await self.send_search_messages(query, server_id=srv_id, channel_id=ch_id)
-            return
-        if cmd == "/thread":
-            if len(parts) < 2:
-                self.ui_status("usage: /thread create <name> | /thread list | /thread join <id> | /thread leave <id> | /thread msg <id> <text>")
-                return
-            subcmd = parts[1].lower()
-            if subcmd == "create":
-                if len(parts) < 3:
-                    self.ui_status("usage: /thread create <name>")
-                    return
-                name = " ".join(parts[2:])
-                ch_id = self.current_channel_id or 0
-                await self.send_thread_create(ch_id, name)
-            elif subcmd == "list":
-                ch_id = self.current_channel_id or 0
-                await self.send_thread_list(ch_id)
-            elif subcmd == "join":
-                if len(parts) < 3:
-                    self.ui_status("usage: /thread join <thread_id>")
-                    return
-                await self.send_thread_join(int(parts[2]))
-            elif subcmd == "leave":
-                if len(parts) < 3:
-                    self.ui_status("usage: /thread leave <thread_id>")
-                    return
-                await self.send_thread_leave(int(parts[2]))
-            elif subcmd in ("msg", "send", "message"):
-                if len(parts) < 4:
-                    self.ui_status("usage: /thread msg <thread_id> <message>")
-                    return
-                thread_id = int(parts[2])
-                content = " ".join(parts[3:])
-                await self.send_thread_message(thread_id, content)
-            elif subcmd == "archive":
-                if len(parts) < 3:
-                    self.ui_status("usage: /thread archive <thread_id>")
-                    return
-                await self.send_thread_archive(int(parts[2]))
-            else:
-                self.ui_status("usage: /thread create|list|join|leave|msg|archive")
-            return
-        self.ui_status(f"unknown command {cmd} — try /help")
+    # --- lifecycle -----------------------------------------------------------
 
     async def run(self) -> None:
         try:
@@ -2653,7 +2718,6 @@ class ChatClient:
         if self.want_screen:
             self.start_screen()
         recv_task = asyncio.create_task(self.recv_loop())
-        input_task = asyncio.create_task(self.input_loop())
         await self._stop.wait()
         self.stop_voice()
         self.stop_video()
@@ -2662,7 +2726,6 @@ class ChatClient:
             self._upnp_mapping.cleanup()
             self._upnp_mapping = None
         recv_task.cancel()
-        input_task.cancel()
         if self.writer:
             self.writer.close()
             try:

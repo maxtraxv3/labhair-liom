@@ -1,1 +1,1 @@
-"""Flet-based GUI for Labhair-liom E2E encrypted chat."""
+"""Flet-based desktop UI for Labhair-liom."""

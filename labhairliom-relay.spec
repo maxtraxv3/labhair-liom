@@ -2,7 +2,7 @@
 """PyInstaller spec for the Labhair-liom relay server."""
 
 import os
-ROOT = os.path.dirname(os.path.abspath(SPECPATH))
+ROOT = os.path.abspath(SPECPATH)
 
 a = Analysis(
     [os.path.join(ROOT, "server", "relay.py")],

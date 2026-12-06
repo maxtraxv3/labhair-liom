@@ -40,10 +40,12 @@ _DEFAULTS: dict[str, Any] = {
     "last_port": 9473,
     "last_room": "demo",
     "last_username": "",
+    "last_tls": True,
+    "verified_fingerprints": {},  # room user_id → pinned fingerprint
 }
 
 
-def _config_dir() -> Path:
+def config_dir() -> Path:
     """Return the platform-appropriate config directory."""
     if sys.platform == "win32":
         base = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
@@ -52,6 +54,11 @@ def _config_dir() -> Path:
     else:
         base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
     return base / "labhairliom"
+
+
+def _config_dir() -> Path:
+    """Backwards-compatible alias for :func:`config_dir`."""
+    return config_dir()
 
 
 class Settings:
@@ -231,3 +238,20 @@ class Settings:
     @last_username.setter
     def last_username(self, v: str) -> None:
         self._data["last_username"] = v
+
+    @property
+    def last_tls(self) -> bool:
+        return bool(self._data.get("last_tls", True))
+
+    @last_tls.setter
+    def last_tls(self, v: bool) -> None:
+        self._data["last_tls"] = bool(v)
+
+    @property
+    def verified_fingerprints(self) -> dict:
+        value = self._data.get("verified_fingerprints", {})
+        return value if isinstance(value, dict) else {}
+
+    @verified_fingerprints.setter
+    def verified_fingerprints(self, v: dict) -> None:
+        self._data["verified_fingerprints"] = dict(v or {})

@@ -8,6 +8,7 @@ venv/
 
 # Build artifacts
 build/
+build-flet/
 dist/
 .buildozer/
 bin/
@@ -32,6 +33,10 @@ bin/
 clonedis
 pi-session-*.html
 *.log
+
+# Local planning / design notes
+SECURITY_FIX_PLAN.md
+DISCORD_LIKE_EXPANSION.md
 
 # Editor / OS
 .DS_Store

@@ -9,10 +9,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import logging
 import os
 import secrets
 from pathlib import Path
 from typing import Optional
+
+log = logging.getLogger("encryption")
 
 
 class FieldEncryptor:
@@ -20,8 +23,8 @@ class FieldEncryptor:
 
     # Fields that should be encrypted per table (everything except IDs and foreign keys)
     ENCRYPTED_FIELDS = {
-        "users": {"username", "email", "display_name", "about_me", "status",
-                  "created_at", "last_seen"},
+        "users": {"username", "email", "display_name", "avatar_url", "about_me",
+                  "status", "created_at", "last_seen"},
         "servers": {"name", "description", "icon_url", "created_at"},
         "channels": {"name", "topic", "created_at", "encryption_key"},
         "messages": {"content", "attachments", "created_at", "edited_at", "deleted_at"},
@@ -35,18 +38,26 @@ class FieldEncryptor:
         "thread_members": {"joined_at"},
         "channel_permissions": {},
         "user_roles": {},
-        "user_profiles": {"bio", "avatar_url", "custom_status"},
+        "user_profiles": {"bio", "avatar_url", "custom_status", "updated_at"},
+        "message_pins": {"pinned_at"},
+        "server_invites": {"code", "created_at", "expires_at"},
     }
 
     # Fields that need lookup hashes (for WHERE clauses on encrypted values)
     LOOKUP_HASH_FIELDS = {
         "users": {"username", "email"},
+        "server_invites": {"code"},
     }
 
     def __init__(self, key: bytes) -> None:
         if len(key) != 32:
             raise ValueError("Key must be 32 bytes (256 bits)")
         self._key = key
+        # Separate key for deterministic lookups/search tokens.  This is an
+        # HMAC key, not a second encryption key.
+        self._lookup_key = hmac.new(
+            key, b"labhairliom-lookup-v1", hashlib.sha256
+        ).digest()
 
     @classmethod
     def generate_key(cls) -> bytes:
@@ -90,36 +101,95 @@ class FieldEncryptor:
         return base64.b64encode(nonce + ciphertext).decode("ascii")
 
     def decrypt(self, encrypted: str) -> str:
-        """Decrypt a value encrypted with encrypt()."""
+        """Decrypt a value encrypted with encrypt().
+
+        Legacy plaintext values are returned unchanged with a warning so a
+        partially migrated database stays readable.  The startup migration
+        rewrites those values; after that this warning indicates a bug.
+        """
         if not encrypted:
             return ""
         try:
-            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-        except ImportError:
-            raise ImportError(
-                "cryptography library required for encryption. "
-                "Install with: pip install cryptography"
-            )
-        try:
-            raw = base64.b64decode(encrypted)
+            raw = base64.b64decode(encrypted, validate=True)
+            if len(raw) < 12 + 16:
+                raise ValueError("ciphertext too short")
             nonce = raw[:12]
             ciphertext = raw[12:]
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
             aesgcm = AESGCM(self._key)
             plaintext = aesgcm.decrypt(nonce, ciphertext, None)
             return plaintext.decode("utf-8")
-        except Exception:
-            # If decryption fails, value might not be encrypted
+        except Exception as exc:
+            log.warning("field decryption failed (%s); returning raw value", exc)
             return encrypted
 
-    @staticmethod
-    def lookup_hash(value: str) -> str:
-        """Generate a deterministic HMAC-SHA256 hash for encrypted field lookups.
-        Uses the raw value (lowercased) so WHERE clauses work.
+    def try_decrypt(self, encrypted: str) -> tuple[bool, str]:
+        """Return ``(decrypted_ok, value)`` without logging on failure."""
+        if not encrypted:
+            return True, ""
+        try:
+            raw = base64.b64decode(encrypted, validate=True)
+            if len(raw) < 12 + 16:
+                raise ValueError("ciphertext too short")
+            nonce = raw[:12]
+            ciphertext = raw[12:]
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+            plaintext = AESGCM(self._key).decrypt(nonce, ciphertext, None)
+            return True, plaintext.decode("utf-8")
+        except Exception:
+            return False, encrypted
+
+    def encrypt_bytes(self, data: bytes) -> str:
+        """Encrypt binary data (e.g. an avatar) as a prefixed base64 string."""
+        if not data:
+            return ""
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        nonce = os.urandom(12)
+        ciphertext = AESGCM(self._key).encrypt(nonce, data, None)
+        return "enc1:" + base64.b64encode(nonce + ciphertext).decode("ascii")
+
+    def decrypt_bytes(self, value) -> bytes:
+        """Decrypt a value produced by :meth:`encrypt_bytes`.
+
+        Legacy plaintext BLOBs are returned unchanged so the migration can
+        rewrite them on the next startup.
         """
+        if value is None or value == "":
+            return b""
+        text: str | None = None
+        if isinstance(value, bytes):
+            try:
+                text = value.decode("ascii")
+            except UnicodeDecodeError:
+                return value
+        else:
+            text = str(value)
+        if text and text.startswith("enc1:"):
+            raw = base64.b64decode(text[5:], validate=True)
+            if len(raw) < 12 + 16:
+                raise ValueError("avatar ciphertext too short")
+            nonce, ciphertext = raw[:12], raw[12:]
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+            return AESGCM(self._key).decrypt(nonce, ciphertext, None)
+        return value if isinstance(value, bytes) else text.encode("utf-8")
+
+    def keyed_hash(self, value: str) -> str:
+        """Deterministic, keyed hash for equality lookups and search tokens."""
         if not value:
             return ""
-        # We use a fixed key derived from the value itself for deterministic hashing.
-        # This is NOT the same as the encryption key — it's just for lookups.
+        return hmac.new(
+            self._lookup_key, value.lower().encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+
+    def lookup_hash(self, value: str) -> str:
+        """Keyed lookup hash for encrypted columns used in WHERE clauses."""
+        return self.keyed_hash(value)
+
+    @staticmethod
+    def legacy_lookup_hash(value: str) -> str:
+        """The old unsalted hash, used only by the migration."""
+        if not value:
+            return ""
         return hashlib.sha256(value.lower().encode("utf-8")).hexdigest()
 
     def encrypt_field(self, table: str, column: str, value: Optional[str]) -> Optional[str]:

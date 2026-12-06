@@ -430,11 +430,30 @@ class ChatView:
         self.page.run_task(self._execute_search, query, user_filter, ch_filter)
 
     async def _execute_search(self, query: str, user_filter: str, ch_filter: str):
-        """Run search and display results."""
+        """Search the open channel locally; fall back to the server for legacy."""
+        target = int(ch_filter) if ch_filter else self.client.current_channel_id
+        if not ch_filter or target == self.client.current_channel_id:
+            needle = query.lower()
+            results = [
+                message for message in self._messages
+                if needle in (message.get("content") or "").lower()
+                and (
+                    not user_filter
+                    or user_filter.lower() in (message.get("username") or "").lower()
+                )
+            ]
+            if self.client.on_search_results:
+                self.client.on_search_results(results)
+            if not results:
+                self.client.ui_status(
+                    "No matches in the messages loaded for this channel. "
+                    "Encrypted history is searched locally."
+                )
+            return
         await self.client.send_search_messages(
             query,
             server_id=self.client.current_server_id or None,
-            channel_id=int(ch_filter) if ch_filter else None,
+            channel_id=target,
         )
 
     def _on_message_hover(self, e):
@@ -691,11 +710,44 @@ class ChatView:
                 self.page.run_task(self.client.send_image_channel, path)
 
     def _on_file_picked(self, e):
-        """Handle file selection."""
-        if e.files and len(e.files) > 0:
-            path = e.files[0].path
-            if path and hasattr(self.client, 'send_file_channel'):
+        """Handle file selection, warning before sending unscrubbable files."""
+        if not (e.files and len(e.files) > 0):
+            return
+        path = e.files[0].path
+        if not path or not hasattr(self.client, 'send_file_channel'):
+            return
+        try:
+            from shared.privacy import inspect_file
+            report = inspect_file(path)
+        except Exception:
+            report = None
+        if report is not None and report.warning:
+            def _send_anyway(ev):
+                self._close_dialog(dialog)
                 self.page.run_task(self.client.send_file_channel, path)
+
+            dialog = ft.AlertDialog(
+                title=ft.Text("This file may contain identifying metadata", color=FG),
+                content=ft.Text(report.warning, color=FG_DIM, size=12),
+                bgcolor=BG_DARK,
+                actions=[
+                    ft.TextButton(
+                        "Cancel",
+                        on_click=lambda ev: self._close_dialog(dialog),
+                    ),
+                    ft.ElevatedButton(
+                        "Send anyway",
+                        bgcolor=RED,
+                        color=FG,
+                        on_click=_send_anyway,
+                    ),
+                ],
+            )
+            self.page.overlay.append(dialog)
+            dialog.open = True
+            self.page.update()
+            return
+        self.page.run_task(self.client.send_file_channel, path)
 
     def _preview_image(self, img_b64: str, filename: str):
         """Open image preview dialog."""

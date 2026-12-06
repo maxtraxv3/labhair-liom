@@ -24,6 +24,10 @@ class AuthHandler:
         if existing:
             return {'success': False, 'error': 'Username already taken'}
 
+        existing_email = await self.db.get_user_by_email(email)
+        if existing_email:
+            return {'success': False, 'error': 'Email already registered'}
+
         password_hash, salt = Auth.hash_password(password)
         user_id = await self.db.create_user(username, email, password_hash, salt)
         await self.db.update_user_status(user_id, 'online')
@@ -41,7 +45,9 @@ class AuthHandler:
         if not user:
             return {'success': False, 'error': 'Invalid username or password'}
 
-        if not Auth.verify_password(password, user['password_hash']):
+        if not Auth.verify_password(
+            password, user['password_hash'], user.get('salt')
+        ):
             return {'success': False, 'error': 'Invalid username or password'}
 
         await self.db.update_user_status(user['id'], 'online')
@@ -75,7 +81,9 @@ class AuthHandler:
             return {'success': False, 'error': 'Not authenticated'}
 
         user = await self.db.get_user_by_id(user_id)
-        if not Auth.verify_password(old_password, user['password_hash']):
+        if not Auth.verify_password(
+            old_password, user['password_hash'], user.get('salt')
+        ):
             return {'success': False, 'error': 'Current password is incorrect'}
 
         valid, msg = Auth.validate_password_strength(new_password)
@@ -83,11 +91,11 @@ class AuthHandler:
             return {'success': False, 'error': msg}
 
         new_hash, new_salt = Auth.hash_password(new_password)
-        await self.db.db.execute(
+        await self.db.backend.execute(
             "UPDATE users SET password_hash = ?, salt = ? WHERE id = ?",
             (new_hash, new_salt, user_id)
         )
-        await self.db.db.commit()
+        await self.db.backend.commit()
 
         session_manager.invalidate_all_user_sessions(user_id)
         return {'success': True}

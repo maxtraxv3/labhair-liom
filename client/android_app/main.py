@@ -1,4 +1,4 @@
-"""Labhair-liom Android client — Kivy-based mobile UI for E2E encrypted chat.
+"""Labhair-liom Android client — Kivy-based mobile UI for self-hosted chat.
 
 Feature parity with the desktop tkinter GUI:
 - Connect screen with host/port + auth (register/login) or legacy room mode
@@ -47,6 +47,7 @@ from kivy.core.window import Window
 from kivy.properties import BooleanProperty
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
+from kivy.uix.checkbox import CheckBox
 from kivy.uix.togglebutton import ToggleButton
 from kivy.uix.image import Image as KivyImage
 from kivy.uix.label import Label
@@ -105,7 +106,7 @@ class ConnectScreen(BoxLayout):
             size_hint_y=None, height=dp(48),
         ))
         self.add_widget(Label(
-            text="E2E Encrypted", font_size=sp(14), color=[0.5, 0.5, 0.5],
+            text="Self-hosted chat", font_size=sp(14), color=[0.5, 0.5, 0.5],
             size_hint_y=None, height=dp(24),
         ))
         self.add_widget(Widget(size_hint_y=None, height=dp(8)))
@@ -117,6 +118,18 @@ class ConnectScreen(BoxLayout):
         for w in (self.host_input, self.port_input):
             conn_fields.add_widget(w)
         self.add_widget(conn_fields)
+
+        tls_row = BoxLayout(
+            orientation="horizontal", spacing=dp(6),
+            size_hint_y=None, height=dp(34),
+        )
+        tls_row.add_widget(Label(
+            text="Use TLS (recommended)", font_size=sp(13), color=FG,
+            size_hint_x=0.85,
+        ))
+        self.tls_check = CheckBox(active=True, size_hint_x=0.15)
+        tls_row.add_widget(self.tls_check)
+        self.add_widget(tls_row)
 
         # Auth mode selector
         mode_row = BoxLayout(orientation="horizontal", spacing=dp(4), size_hint_y=None, height=dp(36))
@@ -218,10 +231,12 @@ class ConnectScreen(BoxLayout):
         except ValueError:
             port = 9473
 
+        use_tls = bool(self.tls_check.active)
+
         if self._auth_mode == "legacy":
             room = self.room_input.text.strip() or "demo"
             name = self.name_input.text.strip() or f"user-{random.randint(1000, 9999)}"
-            self.app.start_client(host, port, room=room, name=name)
+            self.app.start_client(host, port, room=room, name=name, tls=use_tls)
         else:
             username = self.username_input.text.strip()
             password = self.password_input.text.strip()
@@ -232,9 +247,15 @@ class ConnectScreen(BoxLayout):
                 confirm = self.confirm_input.text.strip()
                 if not email or password != confirm:
                     return
-                self.app.start_client(host, port, auth=("register", username, email, password))
+                self.app.start_client(
+                    host, port, auth=("register", username, email, password),
+                    tls=use_tls,
+                )
             else:
-                self.app.start_client(host, port, auth=("login", username, "", password))
+                self.app.start_client(
+                    host, port, auth=("login", username, "", password),
+                    tls=use_tls,
+                )
 
 
 class ChatScreen(BoxLayout):
@@ -1046,7 +1067,8 @@ class LabhairLiomApp(App):
                 pass
 
     def start_client(self, host: str, port: int, room: str = "demo",
-                     name: str = "", auth: tuple | None = None) -> None:
+                     name: str = "", auth: tuple | None = None,
+                     tls: bool = True) -> None:
         if self.client is None:
             self.client = _make_client()
             if self.client is None:
@@ -1057,6 +1079,7 @@ class LabhairLiomApp(App):
         self.client.host = host
         self.client.port = port
         self.client.room = room
+        self.client.tls = tls
         if name:
             self.client.user_id = name
             self.client.display = name

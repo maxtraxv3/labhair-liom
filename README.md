@@ -1,30 +1,31 @@
 # Labhair-liom
 
-End-to-end encrypted chat with Discord-like features.
+Self-hosted chat with a Discord-inspired UI and two security modes.
 
-- **E2E encrypted** — X25519 key exchange + ChaCha20-Poly1305 session encryption
-- **Servers & channels** — persistent Discord-like server/channel system with roles and permissions
+- **Room mode (E2E)** — X25519 key exchange + ChaCha20-Poly1305 session encryption; the relay routes opaque ciphertext.
+- **Server mode (client-side E2E, relay key directory)** — channel messages, DMs, threads, and attachments are encrypted on the client. The relay stores ciphertext, membership, public keys, and metadata. **This is not zero-trust:** a compromised relay can substitute public keys unless fingerprints are verified out of band.
+- **Encrypted identity backup** — export a passphrase-protected copy of your E2E identity and restore it on a new device to read older messages. Argon2id + AES-256-GCM; the file stays with you, not on the relay.
+- **Servers & channels** — persistent Discord-style server/channel system with roles and permissions
 - **Invite-only servers** — all servers require an invite code to join (max 5 servers per user)
-- **Flet GUI** — modern Discord-like desktop UI (Flutter-based, dark theme)
-- **tkinter GUI** — legacy Discord-like interface (still available via `--gui`)
+- **Flet GUI** — modern Discord-inspired desktop UI (Flutter-based, dark theme)
 - **Voice channels** — per-channel voice chat with member tracking
 - **Noise filtering** — mic noise gate and noise suppression options
 - **Camera & screen share** — webcam + desktop capture with JPEG viewer
-- **ADPCM voice** — IMA/DVI ADPCM @ 8 kHz (free, public-domain, ultra-low CPU)
-- **Image sharing** — send images with inline preview (encrypted channel attachments)
-- **File sharing** — send any file with per-channel AES-256-GCM encryption
-- **Direct messages** — private conversations with friends
+- **ADPCM voice** — IMA/DVI ADPCM @ 16 kHz, 64 kbit/s (free, public-domain, ultra-low CPU)
+- **Image sharing** — inline previews encrypted inside the server-mode E2E envelope
+- **File sharing** — attachments encrypted inside the server-mode E2E envelope
+- **Direct messages** — E2E encrypted to the recipient’s published key (relay key directory)
 - **Friend system** — add friends, accept/decline requests, see online status
 - **Member management** — kick/ban users with role-based permissions
 - **User avatars & server icons** — upload images for profiles and servers
-- **Message search** — search across servers/channels with user/channel filters
+- **Message search** — local search in the open channel for E2E messages; server-side search remains for legacy plaintext
 - **Threads** — threaded conversations within channels
 - **Reactions & editing** — add reactions, edit/delete messages
 - **Android** — Kivy mobile client with Camera1 + MediaProjection + mic/speaker
 - **Tor support** — route through Tor hidden services for anonymous relay hosting
 - **Windows** — standalone `.exe` builds for Windows 10/11
 
-The relay is **untrusted**: it only routes opaque ciphertext between room members.
+In room mode the relay only routes opaque ciphertext. In server mode the relay still stores encrypted envelopes, membership, public keys, and metadata; it cannot read message bodies unless it substitutes a member’s public key. Read the trust model below before calling either mode “zero-trust”.
 
 ## Quick start
 
@@ -34,197 +35,82 @@ python3 -m venv .venv
 source .venv/bin/activate   # or: .venv/bin/activate.fish
 pip install -r requirements.txt
 
-# Terminal 1 — relay
+# Shell 1 — relay (TLS on by default, bound to 127.0.0.1)
 python server/relay.py --port 9473
 
-# Terminal 2 — Alice (Flet GUI)
+# Shell 2 — Alice (Flet GUI)
 python client/gui_flet.py --user alice --port 9473
 
-# Terminal 3 — Bob (Flet GUI)
+# Shell 3 — Bob (Flet GUI)
 python client/gui_flet.py --user bob --port 9473
 ```
 
-### Terminal mode
+> Building standalone desktop or Android binaries? See
+> **[BUILDING.md](BUILDING.md)** for Windows 10/11, Debian/Ubuntu,
+> CachyOS/Arch, macOS Intel/Apple Silicon, and Android.
 
-```bash
-# Terminal 1 — relay
-python server/relay.py --port 9473
+### Using the app
 
-# Terminal 2 — Alice (camera + screen share + viewer)
-python client/main.py --user alice --room demo --voice --video --screen --viewer
+The desktop app is the Flet UI (`client/gui_flet.py`); there is no terminal client.
+It provides:
 
-# Terminal 3 — Bob
-python client/main.py --user bob --room demo --voice --video
-```
-
-### Authentication
-
-The GUI provides a connection dialog with three modes:
-- **Sign In** — enter username + password
-- **Register** — create a new account (username, email, password with strength requirements)
-- **Legacy** — connect without an account (room + display name only)
-
-Terminal mode supports authentication via commands:
-
-| Command | Action |
-|---------|--------|
-| `/register <username> <password> [email]` | Create a new account |
-| `/login <username> <password>` | Sign in to an existing account |
-| `/logout` | Sign out |
+- Connection dialog with **Sign In** and **Register** (plus legacy room mode).
+- Server rail, channel sidebar, chat view, and member list.
+- Server/channel settings, roles, invites, and profiles.
+- Direct messages, friends, threads, search, reactions, pins, and message editing.
+- Voice/video/screen controls and the audio settings dialog.
 
 Password requirements: min 8 chars, 1 uppercase, 1 lowercase, 1 digit.
 
-### Servers & Channels
+### Client flags
 
-Once authenticated, you can create and join servers via invite codes:
-
-| Command | Action |
-|---------|--------|
-| `/server create <name> [description]` | Create a new server (max 5 per user) |
-| `/server list` | List your servers |
-| `/server join <id>` | Join via invite code |
-| `/server leave` | Leave current server |
-| `/channel create <name> [type]` | Create a channel (text/voice) |
-| `/channel list` | List channels in current server |
-| `/channel join <id>` | Join a channel |
-| `/channel delete <id>` | Delete a channel (Admin only) |
-
-### Invites
-
-All servers are invite-only. Share invite codes to let others join:
-
-| Command | Action |
-|---------|--------|
-| `/invite create` | Create an invite code |
-| `/invite list` | List active invites |
-| `/invite join <code>` | Join a server via invite code |
-| `/invite delete <id>` | Delete an invite |
-
-### Members & Roles
-
-| Command | Action |
-|---------|--------|
-| `/members` | List members in current server |
-| `/kick <user_id>` | Kick a member (KICK_MEMBERS permission) |
-| `/ban <user_id> [reason]` | Ban a member (BAN_MEMBERS permission) |
-| `/unban <user_id>` | Unban a member (BAN_MEMBERS permission) |
-| `/role create <name> [color]` | Create a role (Admin only) |
-| `/role assign <user_id> <role_id>` | Assign a role to a member |
-| `/role remove <user_id> <role_id>` | Remove a role from a member |
-
-### Direct Messages & Friends
-
-| Command | Action |
-|---------|--------|
-| `/dm <user_id>` | Open a DM conversation |
-| `/dm list` | List DM conversations |
-| `/friend add <user_id>` | Send a friend request |
-| `/friend accept <user_id>` | Accept a friend request |
-| `/friend remove <user_id>` | Remove a friend |
-| `/friend list` | List friends |
-| `/friend pending` | List pending friend requests |
-
-### Media & Sharing
-
-| Command | Action |
-|---------|--------|
-| `/voice on\|off` | ADPCM voice chat |
-| `/video on\|off` | Camera track |
-| `/screen on\|off` | Desktop screen share |
-| `/screen show on\|off` | toggle remote screen frames in terminal (default: off) |
-| `/viewer [off]` | open/close Canvas viewer in browser |
-| `/monitors` | list displays |
-| `/monitor N` | pick monitor for screen share (0 = all) |
-| `/region L T W H` | crop screen share to a pixel region |
-| `/region clear` | full monitor again |
-| `/show [camera\|screen]` | redraw last remote ASCII frame |
-| `/sendimage <path>` | send an image (auto-converted to WebP) |
-| `/images` | list received images |
-| `/sendfile <path>` | send a file (up to 1 MiB) |
-| `/files` | list received files |
-| `/download <id>` | save a received image or file to disk |
-| `/preview <id>` | re-show ASCII preview of a received image |
-| `/peers` | list peers + fingerprints |
-| `/devices` | list audio devices |
-| `/speaker <idx>` | select speaker output device |
-| `/help` | show all commands |
-| `/quit` | exit |
-
-### Threads & Search
-
-| Command | Action |
-|---------|--------|
-| `/thread create <name>` | create a thread in the current channel |
-| `/thread list` | list active threads |
-| `/thread join <id>` | join a thread |
-| `/thread leave <id>` | leave a thread |
-| `/thread msg <id> <text>` | send a message in a thread |
-| `/thread archive <id>` | archive a thread (creator only) |
-| `/search <query>` | search messages across servers |
-| `/search <query> --channel <id>` | search in a specific channel |
-| `/search <query> --server <id>` | search in a specific server |
-
-### Reactions & Editing
-
-| Command | Action |
-|---------|--------|
-| `/react <msg_id> <emoji>` | add a reaction to a message |
-| `/unreact <msg_id> <emoji>` | remove your reaction |
-| `/edit <msg_id> <new content>` | edit your message |
-| `/delete <msg_id>` | delete your message |
-
-### Profiles & Settings
-
-| Command | Action |
-|---------|--------|
-| `/profile view [user_id]` | view a user profile |
-| `/profile set bio <text>` | set your bio |
-| `/profile set status <text>` | set custom status |
-| `/profile set avatar <path>` | upload avatar image |
-| `/status online\|idle\|dnd\|offline` | set online status |
-
-### CLI flags
+`client/gui_flet.py` accepts:
 
 | Flag | Description |
 |------|-------------|
-| `--screen` | start screen share on connect |
-| `--viewer` | open Canvas viewer in browser on connect |
-| `--voice` | start voice chat on connect |
-| `--video` | start camera on connect |
-| `--monitor N` | select monitor for screen share |
-| `--gui` | launch tkinter client GUI |
-| `--flet` | launch Flet GUI (default for `gui_flet.py`) |
-| `--no-gui` | force terminal mode |
-| `--upnp` | map viewer port via UPnP IGD (client) |
-| `--tor` | route through Tor SOCKS5 proxy |
-| `--tor-proxy URL` | custom SOCKS5 proxy (default: `socks5://127.0.0.1:9050`) |
-| `--port PORT` | relay listen port (default: 9473) |
-| `--encrypt-db` | encrypt database with AES-256-GCM field-level encryption |
-| `--host HOST` | relay bind address (default: 0.0.0.0) |
-| `--tls` | connect to relay via TLS |
-| `--no-verify` | skip TLS certificate verification (for self-signed certs) |
+| `--host HOST` | Relay host (default `127.0.0.1`) |
+| `--port PORT` | Relay port (default `9473`) |
+| `--room ROOM` | Legacy room name (default `lobby`) |
+| `--user NAME` | Display name pre-filled in the connection dialog |
+| `--tls` | Connect via TLS (default) |
+| `--no-tls` | Disable TLS (plain TCP; local/trusted networks only) |
+| `--tls-fingerprint FP` | Pin the relay certificate SHA-256 (`aa:bb:…` or hex) |
+| `--no-verify` | Encrypt but do not authenticate the relay (explicit downgrade) |
+| `--identity PATH` | Use a specific persistent room identity JSON (default: config dir) |
 
 ### TLS encryption
 
-All traffic (including authentication) is encrypted in transit when using `--tls`:
+TLS is **on by default** for both the relay and the desktop client. On first
+connection the client pins the relay certificate's SHA-256 fingerprint
+(trust-on-first-use). A later certificate change is rejected until you verify
+the new fingerprint and reconnect with `--tls-fingerprint`.
 
 ```bash
-# Server: auto-generates self-signed cert on first run
-python server/relay.py --tls --port 9473
+# Server (defaults: 127.0.0.1, TLS on, self-signed cert)
+python server/relay.py --port 9473
 
-# Server: use your own cert
-python server/relay.py --tls --certfile /path/to/cert.pem --keyfile /path/to/key.pem
+# LAN access: explicitly expose the relay; TLS stays on
+python server/relay.py --host 0.0.0.0 --port 9473
 
-# Client: connect with TLS (skip verification for self-signed)
-python client/gui_flet.py --tls --no-verify --port 9473
+# Bring your own certificate
+python server/relay.py --certfile /path/to/cert.pem --keyfile /path/to/key.pem
 
-# Terminal client
-python client/main.py --tls --no-verify --user alice --port 9473
+# Client (defaults: TLS on; the self-signed cert is pinned on first use)
+python client/gui_flet.py --port 9473
+
+# Pre-pin a certificate you verified out of band
+python client/gui_flet.py --tls-fingerprint aa:bb:cc:…
 ```
 
-Without `--tls`, the relay runs plain TCP (E2E encryption still protects chat content, but auth packets are exposed). With `--tls`, all traffic including registration and login is encrypted.
+- The relay binds to `127.0.0.1` by default. Use `--host 0.0.0.0` to accept LAN connections.
+- UPnP is **opt-in**: add `--upnp` if you need automatic port mapping.
+- `--no-tls` disables encryption. Only use it on a local/trusted network.
+- `--no-verify` encrypts the link but does not authenticate the relay. It is a last resort and never writes a pin.
+- Pins are stored in `known_hosts.json` under the Labhair-liom config directory (`~/.config/labhairliom/` on Linux). If a relay's certificate legitimately changes, verify the new fingerprint and reconnect with `--tls-fingerprint <new>`; this updates the pin.
 
-The server auto-generates a self-signed certificate (stored as `.labhairliom_cert.pem` and `.labhairliom_key.pem` in the database directory) if no `--certfile`/`--keyfile` is provided. Clients must use `--no-verify` unless the cert is trusted by the system CA store.
+The auto-generated certificate lives in `.labhairliom_cert.pem` and
+`.labhairliom_key.pem` in the database directory. The private key is `chmod
+600`.
 
 ### Relay controls
 
@@ -237,8 +123,11 @@ This requires a local Tor daemon with its ControlPort enabled (default
 packaged Windows relay opens this window when launched normally; pass
 `--no-gui` to use its console mode.
 
-**Relay TLS flags**: `--tls` enables TLS (auto-generates self-signed cert),
-`--certfile PATH` / `--keyfile PATH` for custom certificates.
+**Relay TLS flags**: `--tls` (default), `--no-tls`, `--certfile PATH`,
+`--keyfile PATH`.
+
+**Attachment cap**: `--max-attachment-size BYTES` (default `0` = no
+application-level cap; the transport frame ceiling is 32 MiB).
 
 ### Upload privacy
 
@@ -282,104 +171,46 @@ Adjust the threshold slider to control how aggressively the gate cuts audio.
 - **Server icons**: Click the server settings cog, then "Choose Image" under Server Icon. Images are resized to 128x128 and stored as data URLs.
 - Server bar buttons display icon images when set, otherwise show the first letter of the server name.
 
-## Building for Windows
+## Building
 
-Two standalone `.exe` files can be built — a console relay server and a windowed GUI client.
+Full, platform-specific instructions are in **[BUILDING.md](BUILDING.md)** for:
 
-### Local build (on Windows)
+- Windows 10/11
+- Debian / Ubuntu
+- CachyOS / Arch Linux
+- macOS on Intel and Apple Silicon (M-series)
+- Android (Buildozer / python-for-android)
 
-```bash
-git clone https://github.com/YOU/labhair-liom.git
-cd labhair-liom
-pip install -r requirements.txt pyinstaller
-python build.py
-```
-
-Produces:
-- `dist/labhairliom-relay.exe` — relay server (console)
-- `dist/labhairliom-client.exe` — GUI client (no console window)
-
-### Pre-built downloads
-
-Go to [Releases](../../releases) and grab the latest `labhairliom-relay.exe` and `labhairliom-client.exe` — no Python install required.
-
-### Build via GitHub Actions
-
-Pushing a tag starting with `v` (e.g. `v1.0.0`) triggers an automated build:
+Quick reference:
 
 ```bash
-git tag v1.0.0
-git push --tags
-```
+# Run from source (any desktop OS)
+python3 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+python server/relay.py --port 9473
+python client/gui_flet.py
 
-The workflow builds both `.exe` files on `windows-latest` and attaches them to a GitHub Release.
+# Standalone desktop client (bundles the Flet/Flutter runtime)
+pip install -r requirements-build.txt
+mkdir -p build-flet && cd build-flet
+flet pack ../client/gui_flet.py -n labhairliom-client -y
+cd ..
 
-## Building for Android
+# Standalone relay
+pyinstaller labhairliom-relay.spec
 
-An Android APK can be built using [Buildozer](https://buildozer.readthedocs.io/) + [python-for-android](https://python-for-android.readthedocs.io/).
-
-### Local build on Ubuntu / Debian
-
-```bash
-sudo apt install build-essential git python3-pip autoconf libtool pkg-config \
-  zlib1g-dev libncurses5-dev libtinfo5 cmake libffi-dev libssl-dev openjdk-17-jdk
-
+# Android (Linux or WSL2)
 pip install buildozer cython
 buildozer android debug
 ```
 
-Output: `bin/labhairliom-debug.apk`
+Generated binaries are written to `build-flet/dist/` (GUI), `dist/` (relay),
+and `bin/` (Android).
+Pushing a `v*` tag runs the cross-platform build in
+`.github/workflows/release.yml`.
 
-### Local build on CachyOS / Arch Linux
-
-```bash
-sudo pacman -S base-devel git python-pip autoconf libtool pkgconf zlib \
-  ncurses cmake libffi openssl jdk17-openjdk
-
-pip install buildozer cython
-buildozer android debug
-```
-
-### Local build on Windows
-
-Buildozer requires Linux. On Windows you have two options:
-
-**Option A — WSL2 (recommended)**
-
-```powershell
-wsl --install -d Ubuntu-22.04
-# Inside WSL:
-sudo apt install build-essential git python3-pip autoconf libtool pkg-config \
-  zlib1g-dev libncurses5-dev libtinfo5 cmake libffi-dev libssl-dev openjdk-17-jdk
-pip install buildozer cython
-buildozer android debug
-```
-
-The APK will be in `~/labhair-liom/bin/`. Copy it out with:
-
-```powershell
-wsl cat ~/labhair-liom/bin/labhairliom-debug.apk > labhairliom-debug.apk
-```
-
-**Option B — Docker**
-
-```powershell
-docker run --rm -v "%CD%:/app" -w /app \
-  cython3/buildozer:latest android debug
-```
-
-### Build via GitHub Actions (any OS)
-
-Pushing a tag starting with `v` (e.g. `v1.0.0`) triggers an automated build — no local toolchain needed:
-
-```bash
-git tag v1.0.0
-git push --tags
-```
-
-The workflow builds a debug APK on `ubuntu-latest` and attaches it to a GitHub Release.
-
-### What it includes
+### Android app
 
 The Android app reuses the same crypto, protocol, and codec layers as the desktop client. It features:
 
@@ -394,16 +225,7 @@ The Android app reuses the same crypto, protocol, and codec layers as the deskto
 
 ## Canvas viewer
 
-The Canvas viewer renders screen share as JPEG in a browser with system audio playback. In GUI mode, the viewer opens as a separate tkinter popup window instead.
-
-```bash
-# Start with viewer
-python client/main.py --user alice --room demo --screen --viewer
-
-# Or open viewer later
-/viewer
-/viewer off
-```
+The Canvas viewer renders screen share as JPEG in a browser with system audio playback. Open it from the viewer control in the left server bar; the Flet UI also has an embedded viewer window.
 
 The viewer captures system audio (what plays through your speakers) from the sharing PC via PipeWire/PulseAudio monitor source and streams it to the browser. Click **Enable Sound** in the browser to start audio playback (required by browser autoplay policy).
 
@@ -422,7 +244,7 @@ The viewer captures system audio (what plays through your speakers) from the sha
       ├─ X25519 identity + ephemeral (triple-DH style) ────────────────────┤
       ├─ HKDF-SHA256 → directional ChaCha20-Poly1305 ──────────────────────┤
       ├─ Chat: JSON text ──────────────────────────────────────────────────┤
-      ├─ Voice: ADPCM/ima-v1 frames (20 ms, 8 kHz) ────────────────────────┤
+      ├─ Voice: ADPCM/ima-v1 frames (20 ms, 16 kHz) ───────────────────────┤
       ├─ Video: LABHAIR-LIOM/1.0 frames ───────────────────────────────────┤
       ├─ Image: WebP + ASCII preview ──────────────────────────────────────┤
       ├─ File: raw bytes + metadata ───────────────────────────────────────┤
@@ -431,21 +253,143 @@ The viewer captures system audio (what plays through your speakers) from the sha
 
 ### E2E crypto
 
-1. Each client has a long-term **X25519 identity** key.
-2. On peer join, both send **ephemeral** public keys.
+1. Each client has a persistent **X25519 identity** key plus an **Ed25519 signing key** (`identity.json`, chmod 600). The signing key signs the X25519 key, binding them into one identity.
+2. On peer join, both send signed **ephemeral** public keys. `KEY_EXCHANGE` carries `identity_pub`, `signing_pub`, `identity_sig`, `ephemeral_pub`, and `ephemeral_sig` over `sender|recipient|identity|ephemeral`.
 3. Session material = `ECDH(eph,peer_eph) || ECDH(id,peer_eph) || ECDH(eph,peer_id)`.
-4. HKDF derives two directional AEAD keys (initiator/responder ordered by identity).
-5. Nonces are counters with replay detection. AAD binds `from|to|msg_type`.
+4. HKDF derives two directional **chain keys** (initiator/responder ordered by identity).
+5. Each message gets `HKDF(chain, counter)` as its AEAD key, then the chain ratchets. A bounded skipped-key cache handles out-of-order delivery; replayed or too-old counters are rejected.
+6. Nonces are counters. AAD binds `from|to|msg_type`. The relay also drops any forwarded packet whose `from` does not match the connection identity.
+7. The **User Settings → Security** section shows your fingerprint and the fingerprints of connected room peers; verified fingerprints are pinned and a changed identity is rejected.
+
+The identity is stored in `identity.json` under the config directory (chmod
+600). Use `--identity PATH` to keep separate room identities for separate
+profiles, and back the file up if you rely on fingerprint verification.
+
+### Server-mode E2E trust model
+
+Channel messages, thread messages, DMs, and attachments are encrypted on the
+client with a random per-message key. The key is wrapped to every current
+recipient with static-static X25519 ECDH + HKDF, and the envelope is signed
+with the sender’s Ed25519 key. The relay stores and forwards the envelope.
+
+**This is not zero-trust.** Exactly what the relay can and cannot do:
+
+- It cannot read message bodies or attachments if the public-key directory is
+  correct.
+- It stores and serves public keys. A compromised relay can replace a member’s
+  X25519/Ed25519 public key with its own, receive wrapped message keys, and
+  decrypt. This is detectable only by comparing fingerprints out of band.
+- There is no transparency log or append-only key history. A malicious relay
+  can show different keys to different users.
+- It sees metadata: sender/recipient IDs, channel/thread/server membership,
+  timestamps, message sizes, recipient lists, reactions, pins, typing/presence,
+  roles, invites, and public keys.
+- It can withhold, reorder, drop, delay, or replay messages; it can suppress
+  key publication or add a phantom member whose key it controls (subject to
+  fingerprint pinning).
+- Server-mode messages have **no forward-secrecy ratchet**. Each message has a
+  random key, but a compromised long-term identity key can unwrap messages
+  addressed to it. The room-mode ratchet does not apply.
+- One identity file per install. Logging in from a second device normally
+  creates a new key and publishes it, so older messages are not readable there.
+  **User Settings → Security → Export backup** writes a passphrase-encrypted
+  copy of the identity; restore it before signing in on the new device to
+  decrypt older messages. The backup file contains the private keys — protect
+  it and the passphrase. The relay never stores this backup.
+- Messages are wrapped only for the recipients known at send time. A member
+  who joins a channel, thread, or server later cannot decrypt earlier
+  messages unless someone re-shares them.
+- Legacy plaintext messages and old channel-key attachments remain readable to
+  the relay and server-side search; only new E2E envelopes get the protections
+  above.
+- Server-side search only covers legacy plaintext. E2E messages are searched
+  locally in the open channel.
+- Reactions, pins, edits, and deletions are metadata operations; their content
+  is encrypted, but their existence is relay-visible.
+
+Mitigation: **User Settings → Security** lists server-member fingerprints and
+lets you pin them. Pinned keys are checked when sending and receiving; a key
+change is rejected. Unpinned members are trust-on-first-use.
+
+All current recipients must have published E2E keys. If a member has not, the
+client refuses to send rather than silently downgrading that message to
+plaintext. This means mixed old/new clients cannot exchange E2E messages until
+the old clients are updated.
+
+### Moving to a new device
+
+**User Settings → Security → Export backup** writes a passphrase-encrypted
+identity backup (Argon2id + AES-256-GCM, chmod 600). On the new device, use
+**Restore identity backup** on the sign-in screen *before* signing in. The
+restored identity publishes the same public key, so channel, DM, and thread
+history addressed to the old key decrypts normally.
+
+Caveats:
+
+- The backup file contains your private keys. Anyone with the file and the
+  passphrase can impersonate you and read messages addressed to you. Store it
+  offline and use a strong passphrase.
+- The relay never stores the backup and cannot recover it. If you lose the file
+  and passphrase, old messages addressed to that key are unrecoverable.
+- Restoring *after* signing in publishes the restored key late. Messages sent
+  to the temporary key in between cannot be decrypted by the restored identity.
+- Restored keys change the fingerprint seen by contacts. They will need to
+  re-verify you if they pinned the temporary/new fingerprint.
+- Close the old device/session before signing in on the new one. The relay
+  currently allows one connection per username, so a simultaneous second
+  session with the same name is rejected.
+- The backup does not contain message history itself; it restores the key that
+  lets the client decrypt history still stored by the relay.
 
 ### Database encryption
 
-The relay supports optional AES-256-GCM field-level encryption for the SQLite database:
+The relay uses AES-256-GCM field-level encryption and it is **on by default**
+(`--no-encrypt-db` disables it). Encrypted fields include:
+
+- usernames, emails, display names, avatars, biographies, custom statuses
+- online status, `created_at`, `last_seen`, `updated_at`, `deleted_at`, `edited_at`, `joined_at`, `pinned_at`
+- server/channel names and topics, roles, messages, DMs, attachments
+- channel encryption keys, invite codes, friend-request statuses and reasons
+
+Timestamps and statuses are deliberately kept encrypted. Queries that need to
+order or filter them do so after decryption in Python; message history and
+conversation lists order by numeric IDs instead of timestamps.
+
+Because random-nonce ciphertext cannot be compared, the relay maintains keyed
+HMAC indexes for usernames, emails, invite codes, reaction emojis, and message
+search words. Message search is therefore **whole-word and AND-based**: searching for
+`quick` finds `the quick brown fox`, searching for `quick fox` finds it too,
+but a partial word may not match. The indexes are opaque hashes, not
+plaintext.
+
+Existing databases are migrated automatically on startup: legacy plaintext
+timestamps/statuses, avatar BLOBs, and invite codes are encrypted, lookup
+hashes are recomputed, and the search/reaction token indexes are rebuilt. The
+relay stores an encrypted key-check marker and refuses to start with the wrong
+master key.
+
+The master key is stored in `.labhairliom_key` (chmod 600). It protects a
+stolen database file; it does **not** protect against an attacker who already
+controls the relay host or can read that key file. Back it up separately.
+
+Some structural metadata necessarily stays plaintext so SQLite can join and
+index rows: row IDs, foreign keys, server/channel membership rows, ownership,
+boolean flags (`is_read`, `is_edited`, `is_archived`), permission bitmasks,
+channel positions, and invite use counts. If you also need to hide the social
+graph and schema, use full-disk encryption or a SQLCipher-backed SQLite build.
+
+### PostgreSQL
+
+Use `--db-url postgresql://user:pass@host/dbname` (or pass the URL to
+`--db`). The schema is created on first connect and the same encrypted-field
+layout is used. Timestamp columns are `TEXT` because encrypted values are
+opaque strings; existing PostgreSQL databases are migrated on first connect.
+An optional integration test is included:
 
 ```bash
-python server/relay.py --encrypt-db --port 9473
+LABHAIR_TEST_PG_URL=postgresql://user@127.0.0.1:5432/labhair_test \
+  .venv/bin/python -m pytest tests/test_postgres.py -q
 ```
-
-Encrypted fields include: user passwords, messages, DMs, attachments, channel encryption keys, and invite codes. Encryption keys are stored in `.labhairliom_key`.
 
 ### Voice channels
 
@@ -465,27 +409,14 @@ Voice channels track connected members. Click a voice channel to join; click ano
 
 `gpu-screen-recorder` uses a **persistent streaming mode**: one long-lived process encodes H264/MPEG-TS to a pipe, decoded in real-time by ffmpeg. This achieves ~27 fps vs ~2 fps with per-frame subprocess spawning.
 
-`/monitors` prints the active backend and a grab timing sample.
-
-```bash
-# share primary monitor only
-/screen on
-/monitors
-/monitor 1
-
-# share a window-ish crop (global pixel coords)
-/region 100 100 1280 720
-
-# toggle remote screen display in terminal
-/screen show off
-```
+Choose the capture monitor in **Audio Settings → Screen / Monitor**. The active backend and grab timing are logged at startup. Screen sharing is toggled from the left control bar.
 
 ### ADPCM voice
 
 | Property | Value |
 |----------|--------|
-| Sample rate | 8 kHz mono (resampled from 48 kHz device rate) |
-| Frame | 20 ms (160 samples) |
+| Sample rate | 16 kHz mono (resampled from the device rate) |
+| Frame | 20 ms (320 samples) |
 | Bitrate | 64 kb/s active |
 | DTX | silence suppression with SID frames |
 | Payload tag | `ADPCM/ima-v1` |
@@ -506,25 +437,51 @@ This captures everything playing through the speakers (browser audio, videos, mu
 
 ### Image sharing
 
-Images are converted to WebP on send (quality 80) to save bandwidth. A small ASCII preview is included in the payload so receivers can display it without decoding the full image. Images are stored in memory only — use `/download <id>` to save to disk. Received files are saved to `~/.local/share/labhairliom/images/` on Linux (or `$XDG_DATA_HOME/labhairliom/images/`) or `%LOCALAPPDATA%\labhairliom\images` on Windows.
+Images are converted to WebP on send (quality 80) to save bandwidth and a small preview is included in the payload. Use the attachment button in the composer to send an image; received images can be saved with the download action. Files are stored under `~/.local/share/labhairliom/images/` on Linux (or `$XDG_DATA_HOME/labhairliom/images/`) or `%LOCALAPPDATA%\labhairliom\images` on Windows.
 
 ### File sharing
 
-Send any file up to 1 MiB with `/sendfile <path>`. Files are E2E encrypted like all other traffic. Metadata (name, MIME type, size, SHA-256) is visible to receivers before download. Use `/files` to list and `/download <id>` to save.
+Use the attachment button in the composer to send a file. Channel filenames are
+replaced with a neutral extension (`file.pdf`, `image.webp`, …); MIME type and
+size remain visible so the receiver can open the file.
 
-Channel attachments use per-channel AES-256-GCM encryption keys, distributed to members via `CHANNEL_LIST`/`CHANNEL_JOIN` responses.
+The relay's optional attachment cap is set with
+`--max-attachment-size BYTES` (default `0` = no application-level cap). The
+hard transport ceiling is **32 MiB per frame**, so a single attachment is
+practically limited to roughly 24 MiB after base64/JSON overhead. In
+server-mode E2E the attachment bytes are base64-encoded in the payload and the
+ciphertext is base64-encoded again in the envelope, so the practical file
+ceiling is lower (roughly 18 MiB). The relay applies the cap to the encrypted
+envelope, because it cannot inspect the plaintext attachment. Set a lower cap
+if the relay accepts untrusted users. Older clients with the previous 1 MiB
+frame limit must be updated to exchange larger attachments.
+
+New attachments are encrypted inside the server-mode E2E envelope, so the relay stores ciphertext. Legacy attachments created by older clients used a relay-issued per-channel AES-256-GCM key; the relay holds that key, so **legacy attachments are not E2E**. The same is true of legacy plaintext messages. See the server-mode trust model above and `SECURITY_FIX_PLAN.md` for what remains relay-visible.
 
 ## Tests
 
 ```bash
+# Install the dev test runner once
+.venv/bin/pip install -r requirements-dev.txt
+
 # Run all tests
 .venv/bin/python -m pytest tests/ -v
 
 # Run specific test suites
-.venv/bin/python -m pytest tests/test_message_manager.py -v    # Message tests
-.venv/bin/python -m pytest tests/test_dm_friend.py -v          # DM & friend tests
-.venv/bin/python -m pytest tests/test_member_manager.py -v     # Member management tests
-.venv/bin/python -m pytest tests/test_codecs_crypto.py -v      # Crypto & codec tests
+.venv/bin/python -m pytest tests/test_relay_authorization.py -v # Relay ACL regressions
+.venv/bin/python -m pytest tests/test_tls.py -v                 # TLS pinning / trust
+.venv/bin/python -m pytest tests/test_encryption_at_rest.py -v  # Encrypted DB fields
+.venv/bin/python -m pytest tests/test_room_crypto.py -v         # Signed room identity
+.venv/bin/python -m pytest tests/test_server_e2e.py -v          # Server-mode E2E envelopes
+.venv/bin/python -m pytest tests/test_identity_backup.py -v     # Encrypted identity backup
+.venv/bin/python -m pytest tests/test_message_manager.py -v     # Message tests
+.venv/bin/python -m pytest tests/test_dm_friend.py -v           # DM & friend tests
+.venv/bin/python -m pytest tests/test_member_manager.py -v      # Member management tests
+.venv/bin/python -m pytest tests/test_codecs_crypto.py -v       # Crypto & codec tests
+
+# Optional PostgreSQL integration test
+LABHAIR_TEST_PG_URL=postgresql://user@127.0.0.1:5432/labhair_test \
+  .venv/bin/python -m pytest tests/test_postgres.py -q
 
 # Legacy test runner
 .venv/bin/python tests/test_codecs_crypto.py
@@ -546,9 +503,8 @@ Labhair-liom/
     role_manager.py              # roles, permissions, assign/remove
     thread_manager.py            # thread create/join/leave/messages/archive
   client/
-    main.py                      # interactive client (terminal + asyncio)
-    gui.py                       # tkinter GUI with Discord-like layout
-    gui_flet.py                  # Flet GUI entry point (Flutter-based)
+    main.py                      # headless ChatClient backend (GUI + Android)
+    gui_flet.py                  # Flet desktop UI entry point (the only desktop UI)
     audio_io.py                  # mic/speaker + ADPCM + noise gate/suppression
     video_io.py                  # camera + Labhair-liom + screen loop
     screencap.py                 # desktop capture backends + persistent GSR
@@ -575,18 +531,23 @@ Labhair-liom/
   shared/
     crypto.py                    # X25519 + ChaCha20-Poly1305
     protocol.py                  # length-prefixed packets + MsgType enums
-    adpcm.py                     # IMA/DVI ADPCM voice codec (8 kHz)
+    adpcm.py                     # IMA/DVI ADPCM voice codec (16 kHz)
     labhair_liom.py              # Labhair-liom codec (PIL, no cv2 required)
     image_share.py               # WebP image sharing
     file_share.py                # generic file transfer
-    database.py                  # async SQLite (users, servers, channels, messages, etc.)
+    database.py                  # async SQLite/PostgreSQL (users, servers, channels, messages, etc.)
     encryption.py                # AES-256-GCM field-level encryption for database
     auth.py                      # bcrypt password hashing, session manager
     settings.py                  # client settings (camera, screen, audio preferences)
+    identity.py                  # persistent X25519 + Ed25519 identity (room/server E2E)
+    tls.py                       # TLS contexts, TOFU pinning, known_hosts
     upnp.py                      # UPnP IGD port mapping
     privacy.py                   # metadata scrubbing for shared files
   tests/
   requirements.txt
+  requirements-build.txt         # PyInstaller + Flet CLI build tools
+  requirements-dev.txt           # pytest test tools
+  BUILDING.md                    # platform build guide (Windows/Linux/macOS/Android)
   buildozer.spec                 # Android APK build config (API 35)
   build.py                       # Windows .exe build script
   labhairliom-relay.spec          # PyInstaller spec (relay)
@@ -596,18 +557,19 @@ Labhair-liom/
 ## Notes
 
 - **Discord-like features**: The relay maintains persistent state in SQLite (users, servers, channels, messages, roles, DMs, friendships). Users register accounts and authenticate with bcrypt-hashed passwords. Messages are stored and can be retrieved with history.
-- **Invite-only**: All servers require an invite code to join. Direct server joins are disabled. Server creators can generate invite codes via the GUI or `/invite create` command.
+- **Invite-only**: All servers require an invite code to join. Direct server joins are disabled. Create invites from the server settings dialog.
 - **Server limit**: Each user can own a maximum of 5 servers. Delete a server before creating a new one if at the limit.
-- **Permissions**: Discord-style role-based permissions with 30+ granular permissions (KICK_MEMBERS, BAN_MEMBERS, MANAGE_SERVER, etc.). Default @everyone role cannot kick/ban.
+- **Permissions**: Role-based permissions with granular flags (KICK_MEMBERS, BAN_MEMBERS, MANAGE_SERVER, etc.). The default @everyone role is deliberately limited: it cannot kick, ban, manage channels, manage the server, or administer the server.
 - **Noise filtering**: The VoiceEngine supports three mic modes: none, noise gate (RMS threshold), and noise suppression (adaptive noise floor estimation).
-- **Security**: No forward secrecy ratchet beyond the ephemeral exchange; no authentication of identity keys out-of-band beyond fingerprint display. Compare `/peers` fingerprints on a second channel for MITM resistance. TLS (`--tls`) encrypts all transport traffic including authentication.
-- **Headless**: Without a camera, video still streams an animated ASCII test pattern. Without a mic/speaker, `/voice on` will error with a sounddevice message.
+- **Security**: Room mode uses persistent signed identities, signed key exchange, a per-message chain ratchet (forward secrecy), and replay rejection. Server mode now encrypts channel messages, thread messages, DMs, and attachments on the client, but the relay is still the public-key directory and sees metadata. A compromised relay can substitute keys unless you pin member fingerprints in **User Settings → Security**; there is no transparency log, so this is **not zero-trust**. Server-mode messages also have no forward-secrecy ratchet. An encrypted, passphrase-protected identity backup can be exported and restored on a new device to read history addressed to the same key; it is local-only and the relay never stores it. At rest, sensitive fields (including statuses and timestamps) are AES-256-GCM encrypted and keyed hash indexes support login/search without plaintext. See `SECURITY_FIX_PLAN.md` for the remaining work.
+- **Auth throttling**: registration/login are limited to 10 attempts per minute per source IP. The relay's connection cap counts TCP connections (not room members).
+- **Headless**: Without a camera, video still streams an animated test pattern. If no mic/speaker is available, the UI reports the device error when voice is enabled.
 - **Audio capture**: System audio in the viewer requires PipeWire or PulseAudio with monitor/loopback support. On PipeWire, `pw-record` and `pactl` must be installed. On PulseAudio, `parec` may be used instead. On Windows, WASAPI loopback is used automatically.
-- **UPnP**: Both the relay and viewer can auto-map ports via UPnP IGD when `--upnp` is set (relay does this by default). Requires `miniupnpc` (included in `requirements.txt`). Falls back gracefully if no UPnP gateway is found.
-- **Tor**: The relay can create an ephemeral hidden service with `--tor` (requires Tor with ControlPort enabled and the `stem` library). Clients connect via `--tor` which routes through a local SOCKS5 proxy.
-- **Flet GUI**: Run `python client/gui_flet.py` for the modern Flutter-based interface. Supports all features including voice, video, screen share, noise filtering, avatars, server icons, invites, and server settings.
-- **tkinter GUI**: Run with `--gui` for the legacy interface. The tkinter GUI features a Discord-like layout with server bar, channel sidebar, chat area, and member list.
+- **UPnP**: The relay can auto-map its port via UPnP IGD when started with `--upnp` (opt-in). Requires `miniupnpc` (included in `requirements.txt`) and falls back gracefully if no gateway is found.
+- **Tor**: The relay can create an ephemeral hidden service with `--tor` (requires Tor with ControlPort enabled and the `stem` library).
+- **Flet GUI**: Run `python client/gui_flet.py` for the only desktop interface. Supports voice, video, screen share, noise filtering, avatars, server icons, invites, and server settings.
 - **Android**: Built with Buildozer + python-for-android. Camera uses Camera1 API (pyjnius cannot proxy Camera2's abstract StateCallback). Screen capture uses MediaProjection API with a foreground service (required on Android 14+). The Java `ScreenCaptureHelper` class is compiled into the APK via `android.add_src = src`.
+- **Not affiliated with Discord**: Labhair-liom is an independent project. It is not affiliated with, endorsed by, or sponsored by Discord Inc. The interface is inspired by common chat-app layouts; all assets and the palette are original.
 
 ## Licenses
 

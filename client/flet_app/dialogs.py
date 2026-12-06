@@ -8,6 +8,7 @@ import flet as ft
 from typing import TYPE_CHECKING, Callable
 
 from client.flet_app.theme import *
+from shared.identity import BACKUP_MIN_PASSPHRASE
 
 if TYPE_CHECKING:
     from client.main import ChatClient
@@ -757,6 +758,17 @@ class UserSettingsDialog:
         self._avatar_picker = ft.FilePicker(on_result=self._on_avatar_picked)
         self.page.overlay.append(self._avatar_picker)
 
+        # File pickers for encrypted identity backups
+        self._identity_save_picker = ft.FilePicker(
+            on_result=self._on_identity_save_result
+        )
+        self.page.overlay.append(self._identity_save_picker)
+        self._identity_open_picker = ft.FilePicker(
+            on_result=self._on_identity_open_result
+        )
+        self.page.overlay.append(self._identity_open_picker)
+        self._pending_export_passphrase = ""
+
         self._avatar_label = ft.Text("No new file selected", color=FG_DIM, size=11)
 
         # Privacy: auto-ignore DM requests from non-friends
@@ -767,6 +779,76 @@ class UserSettingsDialog:
             tooltip="Reject DMs from people not on your friends list",
         )
         self.page.run_task(self._load_auto_ignore_value)
+
+        security_rows = [
+            ft.Text(
+                f"Your fingerprint: {self.client.own_fingerprint()}",
+                color=FG, size=12, selectable=True,
+            ),
+            ft.Text(
+                "Compare fingerprints out of band. A verified peer is pinned "
+                "and will be rejected if its identity changes.",
+                color=FG_MUTED, size=11,
+            ),
+        ]
+        peers = self.client.peer_fingerprints()
+        if peers:
+            for peer in peers:
+                security_rows.append(ft.Checkbox(
+                    label=f"{peer['display']} · {peer['fingerprint']}",
+                    value=peer["verified"],
+                    fill_color=ACCENT,
+                    check_color=FG,
+                    label_style=ft.TextStyle(color=FG_DIM, size=11),
+                    on_change=lambda e, p=peer: self.client.mark_peer_verified(
+                        p["user_id"], p["fingerprint"], bool(e.control.value)
+                    ),
+                ))
+        else:
+            security_rows.append(ft.Text("No room peers connected.", color=FG_MUTED, size=11))
+
+        server_peers = self.client.server_fingerprints()
+        if server_peers:
+            security_rows.append(ft.Text(
+                "Server members", color=FG, size=12, weight=ft.FontWeight.BOLD,
+            ))
+            for peer in server_peers:
+                security_rows.append(ft.Checkbox(
+                    label=f"{peer['display']} · {peer['fingerprint']}",
+                    value=peer["verified"],
+                    fill_color=ACCENT,
+                    check_color=FG,
+                    label_style=ft.TextStyle(color=FG_DIM, size=11),
+                    on_change=lambda e, p=peer: self.client.mark_user_verified(
+                        p["user_id"], p["fingerprint"], bool(e.control.value)
+                    ),
+                ))
+
+        security_rows.append(ft.Divider(height=1, color=DIVIDER))
+        security_rows.append(ft.Text(
+            "Identity backup", color=FG, size=12, weight=ft.FontWeight.BOLD,
+        ))
+        security_rows.append(ft.Text(
+            "Encrypt this install's private E2E identity with a passphrase so "
+            "a new device can decrypt older messages. The file contains your "
+            "private keys; protect it and the passphrase.",
+            color=FG_MUTED, size=11,
+        ))
+        security_rows.append(ft.Row([
+            ft.ElevatedButton(
+                "Export backup", icon=ft.Icons.SAVE,
+                tooltip="Save a passphrase-encrypted identity backup",
+                on_click=lambda e: self._show_export_identity_dialog(),
+            ),
+            ft.TextButton(
+                "Restore backup", icon=ft.Icons.RESTORE,
+                tooltip="Replace this install's identity from a backup",
+                on_click=lambda e: self._identity_open_picker.pick_files(
+                    dialog_title="Choose encrypted identity backup",
+                    allowed_extensions=["json"],
+                ),
+            ),
+        ], spacing=8))
 
         content = ft.Container(
             content=ft.Column([
@@ -811,6 +893,9 @@ class UserSettingsDialog:
                                 color=FG_MUTED, size=11),
                     ], spacing=1, expand=True),
                 ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                ft.Divider(height=1, color=DIVIDER),
+                ft.Text("Security", color=FG, size=14, weight=ft.FontWeight.BOLD),
+                *security_rows,
             ], spacing=12),
             width=420,
             padding=20,
@@ -891,6 +976,170 @@ class UserSettingsDialog:
             )
         self.page.snack_bar.open = True
         self._close(dialog)
+
+    def _show_export_identity_dialog(self):
+        self._pending_export_passphrase = ""
+        pass_field = ft.TextField(
+            label="Backup passphrase", password=True, can_reveal_password=True,
+            border_color=FG_DIM, focused_border_color=ACCENT, cursor_color=FG,
+            text_style=ft.TextStyle(color=FG), autofocus=True,
+        )
+        confirm_field = ft.TextField(
+            label="Confirm passphrase", password=True, can_reveal_password=True,
+            border_color=FG_DIM, focused_border_color=ACCENT, cursor_color=FG,
+            text_style=ft.TextStyle(color=FG),
+        )
+        error = ft.Text("", color="#f04747", size=11)
+
+        def do_export(e):
+            passphrase = pass_field.value or ""
+            if len(passphrase) < BACKUP_MIN_PASSPHRASE:
+                error.value = (
+                    f"Use at least {BACKUP_MIN_PASSPHRASE} characters. "
+                    "This passphrase protects your private keys."
+                )
+                self.page.update()
+                return
+            if passphrase != (confirm_field.value or ""):
+                error.value = "Passphrases do not match."
+                self.page.update()
+                return
+            self._pending_export_passphrase = passphrase
+            pass_field.value = ""
+            confirm_field.value = ""
+            self._discard_dialog(dialog)
+            self._identity_save_picker.save_file(
+                dialog_title="Save encrypted identity backup",
+                file_name="labhairliom-identity-backup.json",
+                allowed_extensions=["json"],
+            )
+
+        dialog = ft.AlertDialog(
+            title=ft.Text("Export identity backup", color=FG),
+            content=ft.Container(
+                content=ft.Column([
+                    ft.Text(
+                        "Anyone with this file and passphrase can impersonate "
+                        "you and read your messages. Store it offline.",
+                        color=FG_MUTED, size=11,
+                    ),
+                    pass_field,
+                    confirm_field,
+                    error,
+                ], spacing=10),
+                width=360,
+            ),
+            bgcolor=BG_DARK,
+            actions=[
+                ft.TextButton(
+                    "Cancel",
+                    on_click=lambda e: self._discard_dialog(
+                        dialog, pass_field, confirm_field
+                    ),
+                ),
+                ft.ElevatedButton(
+                    "Export", bgcolor=ACCENT, color=BG_DARK,
+                    on_click=do_export,
+                ),
+            ],
+        )
+        self.page.overlay.append(dialog)
+        dialog.open = True
+        self.page.update()
+
+    def _on_identity_save_result(self, e: ft.FilePickerResultEvent):
+        passphrase = self._pending_export_passphrase
+        self._pending_export_passphrase = ""
+        if not e.path or not passphrase:
+            return
+        try:
+            self.client.export_identity_backup(e.path, passphrase)
+        except Exception as exc:
+            self._show_snack(f"Backup failed: {exc}", error=True)
+            return
+        self._show_snack(f"Encrypted identity backup saved to {e.path}")
+
+    def _on_identity_open_result(self, e: ft.FilePickerResultEvent):
+        if not e.files or not e.files[0].path:
+            return
+        path = e.files[0].path
+        pass_field = ft.TextField(
+            label="Backup passphrase", password=True, can_reveal_password=True,
+            border_color=FG_DIM, focused_border_color=ACCENT, cursor_color=FG,
+            text_style=ft.TextStyle(color=FG), autofocus=True,
+        )
+        error = ft.Text("", color="#f04747", size=11)
+
+        def do_restore(ev):
+            passphrase = pass_field.value or ""
+            if not passphrase:
+                error.value = "Enter the backup passphrase."
+                self.page.update()
+                return
+            dialog.open = False
+            pass_field.value = ""
+            self._discard_dialog(dialog)
+            self.page.run_task(self._restore_identity, path, passphrase)
+
+        dialog = ft.AlertDialog(
+            title=ft.Text("Restore identity backup", color=FG),
+            content=ft.Container(
+                content=ft.Column([
+                    ft.Text(
+                        "This replaces the identity on this install. Messages "
+                        "sent to a newer temporary key may not be readable.",
+                        color=FG_MUTED, size=11,
+                    ),
+                    pass_field,
+                    error,
+                ], spacing=10),
+                width=360,
+            ),
+            bgcolor=BG_DARK,
+            actions=[
+                ft.TextButton(
+                    "Cancel",
+                    on_click=lambda e: self._discard_dialog(dialog, pass_field),
+                ),
+                ft.ElevatedButton(
+                    "Restore", bgcolor=ACCENT, color=BG_DARK,
+                    on_click=do_restore,
+                ),
+            ],
+        )
+        self.page.overlay.append(dialog)
+        dialog.open = True
+        self.page.update()
+
+    async def _restore_identity(self, path: str, passphrase: str):
+        try:
+            await self.client.restore_identity_backup(path, passphrase)
+        except Exception as exc:
+            self._show_snack(f"Restore failed: {exc}", error=True)
+            return
+        self._show_snack(
+            "Identity restored. Re-verify fingerprints with your contacts."
+        )
+
+    def _show_snack(self, message: str, error: bool = False):
+        self.page.snack_bar = ft.SnackBar(
+            content=ft.Text(message, color=FG),
+            bgcolor="#f04747" if error else BG_DARK,
+        )
+        self.page.snack_bar.open = True
+        self.page.update()
+
+    def _discard_dialog(self, dialog: ft.AlertDialog, *fields):
+        """Close a sensitive dialog and drop its passphrase fields."""
+        for field in fields:
+            try:
+                field.value = ""
+            except Exception:
+                pass
+        dialog.open = False
+        if dialog in self.page.overlay:
+            self.page.overlay.remove(dialog)
+        self.page.update()
 
     def _close(self, dialog: ft.AlertDialog):
         dialog.open = False

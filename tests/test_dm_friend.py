@@ -15,7 +15,8 @@ from server.friend_manager import FriendManager
 async def db():
     d = Database(":memory:")
     await d.connect()
-    return d
+    yield d
+    await d.close()
 
 
 @pytest_asyncio.fixture

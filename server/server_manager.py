@@ -1,5 +1,6 @@
 from typing import Dict, Any, List
 from shared.database import Database
+from server.role_manager import Permissions
 
 
 class ServerManager:
@@ -89,24 +90,40 @@ class ServerManager:
         if updates:
             set_clause = ', '.join(f"{k} = ?" for k in updates.keys())
             values = list(updates.values()) + [server_id]
-            await self.db.db.execute(
+            await self.db.backend.execute(
                 f"UPDATE servers SET {set_clause} WHERE id = ?",
                 values
             )
-            await self.db.db.commit()
+            await self.db.backend.commit()
 
         return {'success': True}
 
     async def search_servers(self, query: str, user_id: int = None) -> List[Dict]:
-        safe = self.db._escape_like(query)
-        cursor = await self.db.db.execute(
-            "SELECT id, name, description, icon_url FROM servers WHERE name LIKE ? ESCAPE '\\' AND is_public = 1 LIMIT 50",
-            (f'%{safe}%',)
+        cursor = await self.db.backend.execute(
+            "SELECT id, name, description, icon_url FROM servers WHERE is_public = 1"
         )
         rows = await cursor.fetchall()
-        return [self.db._decrypt_row("servers", dict(row)) for row in rows]
+        needle = (query or "").lower()
+        results: List[Dict] = []
+        for row in rows:
+            server = self.db._decrypt_row("servers", dict(row))
+            text = f"{server.get('name') or ''} {server.get('description') or ''}".lower()
+            if needle in text:
+                results.append(server)
+                if len(results) >= 50:
+                    break
+        return results
 
     async def create_invite(self, server_id: int, creator_id: int, max_uses: int = 0, expires_in_seconds: int = 0) -> dict:
+        member = await self.db.get_server_member(server_id, creator_id)
+        if not member:
+            return {"success": False, "error": "Not a member of this server"}
+        roles = await self.db.get_user_roles(creator_id, server_id)
+        effective = 0
+        for role in roles:
+            effective |= role["permissions"]
+        if not (effective & Permissions.CREATE_INVITE or effective & Permissions.ADMINISTRATOR):
+            return {"success": False, "error": "Missing CREATE_INVITE permission"}
         return await self.db.create_invite(server_id, creator_id, max_uses, expires_in_seconds)
 
     async def join_by_invite(self, code: str, user_id: int) -> dict:

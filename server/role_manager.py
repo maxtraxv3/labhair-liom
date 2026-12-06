@@ -82,7 +82,7 @@ class RoleManager:
         }
 
     async def delete_role(self, role_id: int, user_id: int) -> Dict[str, Any]:
-        cursor = await self.db.db.execute(
+        cursor = await self.db.backend.execute(
             "SELECT server_id FROM roles WHERE id = ?", (role_id,)
         )
         row = await cursor.fetchone()
@@ -93,14 +93,14 @@ class RoleManager:
         if not has_perm:
             return {'success': False, 'error': 'Insufficient permissions'}
 
-        await self.db.db.execute("DELETE FROM roles WHERE id = ?", (role_id,))
-        await self.db.db.commit()
+        await self.db.backend.execute("DELETE FROM roles WHERE id = ?", (role_id,))
+        await self.db.backend.commit()
         return {'success': True}
 
     async def update_role(self, role_id: int, user_id: int,
                          name: str = None, color: int = None,
                          permissions: int = None) -> Dict[str, Any]:
-        cursor = await self.db.db.execute(
+        cursor = await self.db.backend.execute(
             "SELECT server_id FROM roles WHERE id = ?", (role_id,)
         )
         row = await cursor.fetchone()
@@ -122,21 +122,24 @@ class RoleManager:
         if updates:
             set_clause = ', '.join(f"{k} = ?" for k in updates.keys())
             values = list(updates.values()) + [role_id]
-            await self.db.db.execute(
+            await self.db.backend.execute(
                 f"UPDATE roles SET {set_clause} WHERE id = ?",
                 values
             )
-            await self.db.db.commit()
+            await self.db.backend.commit()
 
         return {'success': True}
 
     async def assign_role(self, user_id: int, role_id: int, assigner_id: int) -> Dict[str, Any]:
-        cursor = await self.db.db.execute(
+        cursor = await self.db.backend.execute(
             "SELECT server_id FROM roles WHERE id = ?", (role_id,)
         )
         row = await cursor.fetchone()
         if not row:
             return {'success': False, 'error': 'Role not found'}
+
+        if not await self.db.is_member(row['server_id'], user_id):
+            return {'success': False, 'error': 'Target user is not a member of this server'}
 
         has_perm = await self._check_permission(assigner_id, row['server_id'], Permissions.MANAGE_ROLES)
         if not has_perm:
@@ -146,12 +149,15 @@ class RoleManager:
         return {'success': True}
 
     async def remove_role(self, user_id: int, role_id: int, remover_id: int) -> Dict[str, Any]:
-        cursor = await self.db.db.execute(
+        cursor = await self.db.backend.execute(
             "SELECT server_id FROM roles WHERE id = ?", (role_id,)
         )
         row = await cursor.fetchone()
         if not row:
             return {'success': False, 'error': 'Role not found'}
+
+        if not await self.db.is_member(row['server_id'], user_id):
+            return {'success': False, 'error': 'Target user is not a member of this server'}
 
         has_perm = await self._check_permission(remover_id, row['server_id'], Permissions.MANAGE_ROLES)
         if not has_perm:
@@ -174,8 +180,11 @@ class RoleManager:
         channel = await self.db.get_channel(channel_id)
         if not channel:
             return False
+        server_id = channel['server_id']
+        if not await self.db.is_member(server_id, user_id):
+            return False
 
-        roles = await self.db.get_user_roles(user_id, channel['server_id'])
+        roles = await self.db.get_user_roles(user_id, server_id)
         for role in roles:
             if (role['permissions'] & Permissions.ADMINISTRATOR) == Permissions.ADMINISTRATOR:
                 return True
@@ -191,5 +200,10 @@ class RoleManager:
         return effective
 
     async def _check_permission(self, user_id: int, server_id: int, permission: int) -> bool:
+        # Membership is a precondition for every server-scoped permission.
+        if not await self.db.is_member(server_id, user_id):
+            return False
         effective = await self.get_user_effective_permissions(user_id, server_id)
+        if effective & Permissions.ADMINISTRATOR:
+            return True
         return (effective & permission) == permission

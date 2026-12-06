@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import secrets
 import re
 from typing import Optional, Tuple, Dict
@@ -29,21 +31,23 @@ class Auth:
             return password_hash.hex(), salt
 
     @staticmethod
-    def verify_password(password: str, password_hash: str) -> bool:
+    def verify_password(
+        password: str, password_hash: str, salt: Optional[str] = None
+    ) -> bool:
         if HAS_BCRYPT:
             return bcrypt.checkpw(
                 password.encode('utf-8'),
                 password_hash.encode('utf-8')
             )
-        else:
-            salt = password_hash[:32] if len(password_hash) > 32 else ""
-            computed = hashlib.pbkdf2_hmac(
-                'sha256',
-                password.encode('utf-8'),
-                salt.encode('utf-8'),
-                100000
-            )
-            return computed.hex() == password_hash
+        if not salt:
+            return False
+        computed = hashlib.pbkdf2_hmac(
+            'sha256',
+            password.encode('utf-8'),
+            salt.encode('utf-8'),
+            100000
+        )
+        return hmac.compare_digest(computed.hex(), password_hash)
 
     @staticmethod
     def generate_token() -> str:

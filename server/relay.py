@@ -17,6 +17,7 @@ import queue
 import ssl
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -25,8 +26,21 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from shared.crypto import b64, b64d  # noqa: E402
-from shared.protocol import FrameReader, MsgType, Packet, pack_json, unpack_json  # noqa: E402
+from shared.crypto import (  # noqa: E402
+    b64,
+    b64d,
+    verify_identity,
+    verify_key_exchange,
+    verify_server_envelope,
+)
+from shared.protocol import (  # noqa: E402
+    MAX_PAYLOAD,
+    FrameReader,
+    MsgType,
+    Packet,
+    pack_json,
+    unpack_json,
+)
 from shared.database import Database  # noqa: E402
 from shared.encryption import FieldEncryptor  # noqa: E402
 from shared.auth import session_manager  # noqa: E402
@@ -73,14 +87,15 @@ def _generate_self_signed_cert(cert_path: str, key_path: str) -> None:
     subject = issuer = x509.Name([
         x509.NameAttribute(NameOID.COMMON_NAME, "labhairliom-relay"),
     ])
+    now = datetime.datetime.now(datetime.timezone.utc)
     cert = (
         x509.CertificateBuilder()
         .subject_name(subject)
         .issuer_name(issuer)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(datetime.datetime.utcnow())
-        .not_valid_after(datetime.datetime.utcnow() + datetime.timedelta(days=3650))
+        .not_valid_before(now)
+        .not_valid_after(now + datetime.timedelta(days=3650))
         .add_extension(x509.SubjectAlternativeName([
             x509.DNSName("localhost"),
             x509.IPAddress(ipaddress.IPv4Address("127.0.0.1")),
@@ -93,6 +108,11 @@ def _generate_self_signed_cert(cert_path: str, key_path: str) -> None:
         serialization.PrivateFormat.TraditionalOpenSSL,
         serialization.NoEncryption(),
     ))
+    # The private key must not be readable by other local users.
+    try:
+        os.chmod(key_path, 0o600)
+    except OSError:
+        pass
 
 
 class Peer:
@@ -103,6 +123,8 @@ class Peer:
         self.db_user_id: int = 0
         self.display: str = ""
         self.identity_pub: bytes = b""
+        self.signing_pub: bytes = b""
+        self.identity_sig: bytes = b""
         self.room: str = ""
         self.token: str = ""
         self.current_server_id: int = 0
@@ -129,12 +151,76 @@ class Relay:
         self.friend_manager = FriendManager(db) if db else None
         self.member_manager = MemberManager(db, self.role_manager) if db and self.role_manager else None
         self.thread_manager = ThreadManager(db) if db else None
-        self.channel_peers: dict[int, set[str]] = {}  # channel_id → set of peer user_ids
+        self.channel_peers: dict[int, set[int]] = {}  # channel_id → set of db user IDs
         self.voice_channel_members: dict[int, dict[str, str]] = {}  # channel_id → {user_id: display_name}
         self.admin_auth_enabled: bool = False
         self.require_auth: bool = False
         self.auto_auth: bool = False
+        self.max_attachment_bytes: int = 0  # 0 = no application-level cap
         self._max_connections: int = 1000
+        self._auth_attempts: dict[str, list[float]] = {}
+
+    # Centralized authorization for handlers that are easy to forget.
+    # Values are the response message type sent on denial.
+    _CHANNEL_GUARDED = {
+        MsgType.CHANNEL_JOIN: MsgType.CHANNEL_JOIN,
+        # MESSAGE_SEND stays in its handler so large E2E envelopes are not
+        # JSON-parsed twice.
+        MsgType.MESSAGE_HISTORY: MsgType.MESSAGE_HISTORY,
+        MsgType.THREAD_CREATE: MsgType.THREAD_CREATE,
+        MsgType.THREAD_LIST: MsgType.THREAD_LIST,
+    }
+    _THREAD_GUARDED = {
+        MsgType.THREAD_JOIN: MsgType.THREAD_JOIN,
+        MsgType.THREAD_LEAVE: MsgType.THREAD_LEAVE,
+        MsgType.THREAD_INFO: MsgType.THREAD_INFO,
+        MsgType.THREAD_MESSAGE_SEND: MsgType.THREAD_MESSAGE_SEND,
+        MsgType.THREAD_MESSAGE_HISTORY: MsgType.THREAD_MESSAGE_HISTORY,
+        MsgType.THREAD_ARCHIVE: MsgType.THREAD_ARCHIVE,
+    }
+
+    async def _authorize(self, peer: Peer, t: MsgType, payload: bytes) -> bool:
+        """Return False after sending a denial if the handler is guarded."""
+        guarded = t in self._CHANNEL_GUARDED or t in self._THREAD_GUARDED
+        if not guarded:
+            return True
+        try:
+            body = unpack_json(payload)
+        except Exception:
+            return True  # the handler will produce the protocol error
+
+        if t in self._THREAD_GUARDED:
+            try:
+                thread_id = int(body.get("thread_id", 0) or 0)
+            except (TypeError, ValueError):
+                thread_id = 0
+            if await self._check_thread_access(peer, thread_id):
+                return True
+            error = "not a member of this thread"
+        else:
+            channel_id = body.get("channel_id") or peer.current_channel_id
+            if not channel_id:
+                if t == MsgType.CHANNEL_JOIN:
+                    return True  # channel_id=0 clears the current channel
+                error = "channel_id required"
+            else:
+                try:
+                    channel_id = int(channel_id)
+                except (TypeError, ValueError):
+                    channel_id = 0
+                if channel_id and await self._check_channel_membership(peer, channel_id):
+                    return True
+                error = "not a member of this channel"
+
+        response = self._CHANNEL_GUARDED.get(t) or self._THREAD_GUARDED.get(t)
+        if response is not None:
+            denial = {"success": False, "error": error}
+            if response in (MsgType.MESSAGE_HISTORY, MsgType.THREAD_MESSAGE_HISTORY):
+                denial["messages"] = []
+            if response == MsgType.THREAD_LIST:
+                denial["threads"] = []
+            await peer.send(pack_json(response, denial))
+        return False
 
     async def _check_channel_membership(self, peer: Peer, channel_id: int) -> bool:
         """Check if peer is a member of the server that owns channel_id."""
@@ -153,6 +239,108 @@ class Relay:
         if not self.db or not server_id:
             return False
         return await self.db.is_member(server_id, peer.db_user_id)
+
+    async def _check_thread_access(self, peer: Peer, thread_id: int) -> bool:
+        """A thread is accessible when its parent channel is accessible."""
+        if not self.db or not thread_id:
+            return False
+        thread = await self.db.get_thread(thread_id)
+        if not thread:
+            return False
+        return await self._check_channel_membership(peer, thread.get("channel_id", 0))
+
+    def _attachment_limit_error(self, attachments) -> str | None:
+        """Return an error if the configured attachment cap is exceeded."""
+        if not self.max_attachment_bytes or not isinstance(attachments, list):
+            return None
+        total = 0
+        for attachment in attachments:
+            if not isinstance(attachment, dict):
+                continue
+            data = attachment.get("data")
+            if isinstance(data, str) and data:
+                # base64 length → decoded size (slightly conservative)
+                total += (len(data) * 3) // 4
+        if total > self.max_attachment_bytes:
+            return (
+                f"attachment too large: {total} bytes "
+                f"(server limit {self.max_attachment_bytes} bytes)"
+            )
+        return None
+
+    def _e2e_size_error(self, e2e) -> str | None:
+        """Apply the attachment cap to the encrypted envelope size."""
+        if not self.max_attachment_bytes or not isinstance(e2e, dict):
+            return None
+        try:
+            size = len(json.dumps(e2e, separators=(",", ":")))
+        except Exception:
+            return "invalid e2e envelope"
+        if size > self.max_attachment_bytes:
+            return (
+                f"encrypted message too large: {size} bytes "
+                f"(server limit {self.max_attachment_bytes} bytes)"
+            )
+        return None
+
+    async def _validate_e2e(
+        self, peer: Peer, e2e, expected_context: str
+    ) -> str | None:
+        if not isinstance(e2e, dict):
+            return "invalid e2e envelope"
+        if not isinstance(e2e.get("wrapped"), dict):
+            return "invalid e2e recipients"
+        uuid = e2e.get("uuid")
+        if not isinstance(uuid, str) or not uuid or len(uuid) > 128:
+            return "invalid e2e message id"
+        if not isinstance(e2e.get("nonce"), str) or not isinstance(e2e.get("ct"), str):
+            return "invalid e2e payload"
+        try:
+            sender_id = int(e2e.get("sender_id", 0) or 0)
+        except (TypeError, ValueError):
+            return "invalid e2e sender"
+        if sender_id != peer.db_user_id:
+            return "e2e sender does not match connection"
+        if str(e2e.get("context", "")) != expected_context:
+            return "e2e context mismatch"
+        keys = await self.db.get_user_keys(peer.db_user_id)
+        if not keys:
+            return "publish E2E keys before sending"
+        if (
+            str(e2e.get("identity_pub", "")) != keys["identity_pub"]
+            or str(e2e.get("signing_pub", "")) != keys["signing_pub"]
+        ):
+            return "e2e key does not match published identity"
+        try:
+            signing_pub = b64d(keys["signing_pub"])
+        except Exception:
+            return "invalid published signing key"
+        if not verify_server_envelope(signing_pub, e2e):
+            return "invalid e2e signature"
+        return None
+
+    def _auth_throttled(self, peer: Peer) -> bool:
+        """Simple per-IP auth attempt throttle (10 attempts / 60 seconds)."""
+        writer = getattr(peer, "writer", None)
+        peername = writer.get_extra_info("peername") if writer else None
+        ip = peername[0] if isinstance(peername, tuple) else "unknown"
+        # Tor hidden-service and local clients all appear as loopback; do not
+        # let one client lock out every Tor user on the relay.
+        if ip in ("127.0.0.1", "::1", "localhost"):
+            return False
+        now = time.monotonic()
+        attempts = [t for t in self._auth_attempts.get(ip, []) if now - t < 60.0]
+        if len(attempts) >= 10:
+            self._auth_attempts[ip] = attempts
+            return True
+        attempts.append(now)
+        self._auth_attempts[ip] = attempts
+        if len(self._auth_attempts) > 10000:
+            # Bound memory from spoofed source churn.
+            self._auth_attempts = {
+                k: v for k, v in self._auth_attempts.items() if now - v[-1] < 60.0
+            }
+        return False
 
     def list_peers(self) -> list[dict]:
         """Return a snapshot of all connected peers for the admin GUI."""
@@ -242,7 +430,9 @@ class Relay:
             return
         self.peer_count += 1
         peer = Peer(reader, writer)
-        fr = FrameReader()
+        # Before authentication, only accept small control/auth frames.  The
+        # full attachment ceiling opens once the peer is authenticated.
+        fr = FrameReader(max_payload=64 * 1024, max_buffer=128 * 1024)
         log.info("connect (total: %d)", self.peer_count)
 
         auth_timeout: asyncio.Task | None = None
@@ -280,6 +470,9 @@ class Relay:
                     if auth_timeout and not auth_timeout.done() and peer.db_user_id:
                         auth_timeout.cancel()
                     await self._dispatch(peer, pkt)
+                    if peer.db_user_id and fr.max_payload < MAX_PAYLOAD:
+                        fr.max_payload = MAX_PAYLOAD
+                        fr.max_buffer = FrameReader.MAX_BUFFER
         except (asyncio.IncompleteReadError, ConnectionError, OSError):
             pass
         except Exception:
@@ -341,12 +534,14 @@ class Relay:
                             await peer.send(pack_json(MsgType.AUTH_ERROR, {"error": "username conflict"}))
                             return
                 peer.db_user_id = user_id
-                peer.user_id = str(user_id)
+                if not peer.user_id:
+                    peer.user_id = str(user_id)
                 try:
                     await peer.send(pack_json(MsgType.AUTH_SUCCESS, {
                         'user_id': user_id,
                         'username': display,
                         'admin_auth': True,
+                        'max_attachment_bytes': self.max_attachment_bytes,
                     }))
                 except Exception:
                     pass
@@ -360,9 +555,50 @@ class Relay:
             await self._handle_logout(peer)
             return
 
-        # Forward E2E payloads as-is
+        # Central authorization guard for handlers that accept a channel/thread.
+        if not await self._authorize(peer, t, pkt.payload):
+            return
+
+        # Forward E2E payloads only when the claimed sender matches this
+        # connection.  This stops one authenticated peer from spoofing another
+        # peer's `from` field even before client-side signature verification.
         if t in (MsgType.KEY_EXCHANGE, MsgType.CHAT, MsgType.VOICE, MsgType.VIDEO,
-                 MsgType.IMAGE, MsgType.FILE, MsgType.CONTROL):
+                 MsgType.IMAGE, MsgType.FILE):
+            try:
+                body = unpack_json(pkt.payload)
+            except Exception:
+                await peer.send(pack_json(MsgType.ERROR, {"error": "invalid payload"}))
+                return
+            if body.get("from") != peer.user_id:
+                log.warning(
+                    "dropping %s with spoofed from=%r (connection=%r)",
+                    t, body.get("from"), peer.user_id,
+                )
+                return
+            if t == MsgType.KEY_EXCHANGE:
+                try:
+                    ident = b64d(body["identity_pub"])
+                    signing = b64d(body["signing_pub"])
+                    eph = b64d(body["ephemeral_pub"])
+                    eph_sig = b64d(body["ephemeral_sig"])
+                    recipient = str(body.get("to", ""))
+                    if not verify_key_exchange(
+                        signing, peer.user_id, recipient, ident, eph, eph_sig
+                    ):
+                        log.warning("dropping KEY_EXCHANGE with bad signature from %s", peer.user_id)
+                        return
+                    if ident != peer.identity_pub or signing != peer.signing_pub:
+                        log.warning("dropping KEY_EXCHANGE with mismatched identity from %s", peer.user_id)
+                        return
+                    if recipient not in self.rooms.get(peer.room, {}):
+                        log.warning("dropping KEY_EXCHANGE for unknown recipient %r", recipient)
+                        return
+                except Exception:
+                    log.warning("dropping malformed KEY_EXCHANGE from %s", peer.user_id)
+                    return
+            await self._broadcast(peer, pkt)
+            return
+        if t == MsgType.CONTROL:
             await self._broadcast(peer, pkt)
             return
 
@@ -515,6 +751,10 @@ class Relay:
             await self._handle_status_update(peer, unpack_json(pkt.payload))
         elif t == MsgType.PRESENCE_UPDATE:
             await self._handle_presence_update(peer)
+        elif t == MsgType.PUBLISH_KEYS:
+            await self._handle_publish_keys(peer, unpack_json(pkt.payload))
+        elif t == MsgType.KEY_GET:
+            await self._handle_key_get(peer, unpack_json(pkt.payload))
         elif t == MsgType.SETTINGS_GET:
             await self._handle_settings_get(peer)
         elif t == MsgType.SETTINGS_UPDATE:
@@ -529,14 +769,21 @@ class Relay:
         if not self.auth_handler:
             await peer.send(pack_json(MsgType.AUTH_ERROR, {"error": "Server not configured"}))
             return
+        if self._auth_throttled(peer):
+            await peer.send(pack_json(MsgType.AUTH_ERROR, {
+                "error": "too many authentication attempts; try again later",
+            }))
+            return
         result = await self.auth_handler.register(
             body.get('username', ''), body.get('email', ''), body.get('password', '')
         )
         if result['success']:
             peer.db_user_id = result['user_id']
-            peer.user_id = str(result['user_id'])
+            if not peer.user_id:
+                peer.user_id = str(result['user_id'])
             peer.display = result['username']
             peer.token = result['token']
+            result['max_attachment_bytes'] = self.max_attachment_bytes
             await peer.send(pack_json(MsgType.AUTH_SUCCESS, result))
         else:
             await peer.send(pack_json(MsgType.AUTH_ERROR, result))
@@ -545,12 +792,19 @@ class Relay:
         if not self.auth_handler:
             await peer.send(pack_json(MsgType.AUTH_ERROR, {"error": "Server not configured"}))
             return
+        if self._auth_throttled(peer):
+            await peer.send(pack_json(MsgType.AUTH_ERROR, {
+                "error": "too many authentication attempts; try again later",
+            }))
+            return
         result = await self.auth_handler.login(body.get('username', ''), body.get('password', ''))
         if result['success']:
             peer.db_user_id = result['user_id']
-            peer.user_id = str(result['user_id'])
+            if not peer.user_id:
+                peer.user_id = str(result['user_id'])
             peer.display = result.get('display_name') or result['username']
             peer.token = result['token']
+            result['max_attachment_bytes'] = self.max_attachment_bytes
             await peer.send(pack_json(MsgType.AUTH_SUCCESS, result))
         else:
             await peer.send(pack_json(MsgType.AUTH_ERROR, result))
@@ -560,7 +814,8 @@ class Relay:
             await self.auth_handler.logout(peer.token)
         peer.token = ""
         peer.db_user_id = 0
-        peer.user_id = ""
+        # Keep the room identity/display; logging out of the account does not
+        # leave the room, and changing the identity here would break peer maps.
         await peer.send(pack_json(MsgType.LOGOUT, {}))
 
     async def _handle_admin_auth_request(self, peer: Peer, body: dict) -> None:
@@ -577,11 +832,13 @@ class Relay:
                 "".join(random.choices(string.ascii_letters + string.digits, k=16)),
             )
             peer.db_user_id = user_id
-            peer.user_id = str(user_id)
+            if not peer.user_id:
+                peer.user_id = str(user_id)
             await peer.send(pack_json(MsgType.AUTH_SUCCESS, {
                 'user_id': user_id,
                 'username': display,
                 'admin_auth': True,
+                'max_attachment_bytes': self.max_attachment_bytes,
             }))
             log.info("auto auth: user_id=%d display=%s", user_id, display)
             return
@@ -730,18 +987,32 @@ class Relay:
 
     async def _handle_channel_join(self, peer: Peer, body: dict) -> None:
         channel_id = body.get('channel_id', 0)
+        channel = await self.channel_manager.get_channel_info(channel_id) if channel_id else None
+
+        # Joining a channel is a server-scoped action.  Check access before
+        # changing any state or disclosing the channel attachment key.
+        if channel_id and not channel:
+            await peer.send(pack_json(MsgType.CHANNEL_JOIN, {
+                'success': False, 'error': 'channel not found',
+            }))
+            return
+        if channel_id and not await self._check_channel_membership(peer, channel_id):
+            await peer.send(pack_json(MsgType.CHANNEL_JOIN, {
+                'success': False, 'error': 'not a member of this channel',
+            }))
+            return
+
         # Remove from old channel
         if peer.current_channel_id and peer.current_channel_id in self.channel_peers:
-            self.channel_peers[peer.current_channel_id].discard(peer.user_id)
+            self.channel_peers[peer.current_channel_id].discard(peer.db_user_id)
         # If old channel was voice, remove from voice tracking
         if peer.current_channel_id and peer.current_channel_id in self.voice_channel_members:
             self.voice_channel_members[peer.current_channel_id].pop(peer.user_id, None)
 
         peer.current_channel_id = channel_id
         if channel_id:
-            self.channel_peers.setdefault(channel_id, set()).add(peer.user_id)
+            self.channel_peers.setdefault(channel_id, set()).add(peer.db_user_id)
 
-        channel = await self.channel_manager.get_channel_info(channel_id)
         if channel:
             peer.current_server_id = channel.get('server_id', 0)
             # Track voice channel membership
@@ -769,13 +1040,33 @@ class Relay:
         if not await self._check_channel_membership(peer, channel_id):
             await peer.send(pack_json(MsgType.MESSAGE_SEND, {'success': False, 'error': 'not a member of this channel'}))
             return
+        e2e = body.get('e2e')
+        if e2e is not None:
+            e2e_error = await self._validate_e2e(
+                peer, e2e, f"channel:{channel_id}"
+            )
+            if e2e_error:
+                await peer.send(pack_json(MsgType.MESSAGE_SEND, {
+                    'success': False, 'error': e2e_error,
+                }))
+                return
+        limit_error = (
+            self._e2e_size_error(e2e) if e2e is not None
+            else self._attachment_limit_error(body.get('attachments'))
+        )
+        if limit_error:
+            await peer.send(pack_json(MsgType.MESSAGE_SEND, {
+                'success': False, 'error': limit_error,
+            }))
+            return
         result = await self.message_manager.send_message(
             channel_id,
             peer.db_user_id,
             body.get('content', ''),
             attachments=body.get('attachments'),
             embeds=body.get('embeds'),
-            reply_to_id=body.get('reply_to_id')
+            reply_to_id=body.get('reply_to_id'),
+            e2e=e2e,
         )
         if result.get('success') and result.get('message'):
             result['message']['username'] = peer.display
@@ -815,13 +1106,48 @@ class Relay:
         await peer.send(pack_json(MsgType.MESSAGE_HISTORY, result))
 
     async def _handle_message_edit(self, peer: Peer, body: dict) -> None:
+        e2e = body.get('e2e')
+        target_channel = peer.current_channel_id
+        if e2e is not None:
+            message = await self.db.get_message(body.get('message_id', 0))
+            if not message:
+                await peer.send(pack_json(MsgType.MESSAGE_EDIT, {
+                    'success': False, 'error': 'message not found',
+                }))
+                return
+            try:
+                target_channel = int(message.get('channel_id', 0) or 0)
+            except (TypeError, ValueError):
+                target_channel = 0
+            if not await self._check_channel_membership(peer, target_channel):
+                await peer.send(pack_json(MsgType.MESSAGE_EDIT, {
+                    'success': False, 'error': 'not a member of this channel',
+                }))
+                return
+            e2e_error = await self._validate_e2e(
+                peer, e2e, f"channel:{target_channel}"
+            )
+            if e2e_error:
+                await peer.send(pack_json(MsgType.MESSAGE_EDIT, {
+                    'success': False, 'error': e2e_error,
+                }))
+                return
+            limit_error = self._e2e_size_error(e2e)
+            if limit_error:
+                await peer.send(pack_json(MsgType.MESSAGE_EDIT, {
+                    'success': False, 'error': limit_error,
+                }))
+                return
         result = await self.message_manager.edit_message(
-            body.get('message_id', 0), peer.db_user_id, body.get('content', '')
+            body.get('message_id', 0), peer.db_user_id,
+            body.get('content', ''), e2e=e2e,
         )
+        if result.get('success'):
+            result['channel_id'] = target_channel
         await peer.send(pack_json(MsgType.MESSAGE_EDIT, result))
         if result.get('success'):
             await self._broadcast_to_channel(
-                peer.current_channel_id,
+                target_channel,
                 pack_json(MsgType.MESSAGE_EDIT, result),
                 exclude_user=peer.db_user_id
             )
@@ -839,29 +1165,45 @@ class Relay:
             )
 
     async def _handle_reaction_add(self, peer: Peer, body: dict) -> None:
+        message_id = body.get('message_id', 0)
+        msg = await self.db.get_message(message_id) if message_id else None
+        channel_id = msg.get('channel_id', 0) if msg else 0
+        if not msg or not await self._check_channel_membership(peer, channel_id):
+            await peer.send(pack_json(MsgType.MESSAGE_REACTION_ADD, {
+                'success': False, 'error': 'message not found or not accessible',
+            }))
+            return
         result = await self.message_manager.add_reaction(
-            body.get('message_id', 0), peer.db_user_id, body.get('emoji', '')
+            message_id, peer.db_user_id, body.get('emoji', '')
         )
         if result.get('success'):
             result['username'] = peer.display
         await peer.send(pack_json(MsgType.MESSAGE_REACTION_ADD, result))
         if result.get('success'):
             await self._broadcast_to_channel(
-                peer.current_channel_id,
+                channel_id,
                 pack_json(MsgType.MESSAGE_REACTION_ADD, result),
                 exclude_user=peer.db_user_id
             )
 
     async def _handle_reaction_remove(self, peer: Peer, body: dict) -> None:
+        message_id = body.get('message_id', 0)
+        msg = await self.db.get_message(message_id) if message_id else None
+        channel_id = msg.get('channel_id', 0) if msg else 0
+        if not msg or not await self._check_channel_membership(peer, channel_id):
+            await peer.send(pack_json(MsgType.MESSAGE_REACTION_REMOVE, {
+                'success': False, 'error': 'message not found or not accessible',
+            }))
+            return
         result = await self.message_manager.remove_reaction(
-            body.get('message_id', 0), peer.db_user_id, body.get('emoji', '')
+            message_id, peer.db_user_id, body.get('emoji', '')
         )
         if result.get('success'):
             result['username'] = peer.display
         await peer.send(pack_json(MsgType.MESSAGE_REACTION_REMOVE, result))
         if result.get('success'):
             await self._broadcast_to_channel(
-                peer.current_channel_id,
+                channel_id,
                 pack_json(MsgType.MESSAGE_REACTION_REMOVE, result),
                 exclude_user=peer.db_user_id
             )
@@ -869,8 +1211,14 @@ class Relay:
     # --- Thread handlers ---
 
     async def _handle_thread_create(self, peer: Peer, body: dict) -> None:
+        channel_id = body.get('channel_id', peer.current_channel_id)
+        if not channel_id or not await self._check_channel_membership(peer, channel_id):
+            await peer.send(pack_json(MsgType.THREAD_CREATE, {
+                'success': False, 'error': 'not a member of this channel',
+            }))
+            return
         result = await self.thread_manager.create_thread(
-            body.get('channel_id', peer.current_channel_id),
+            channel_id,
             peer.db_user_id,
             body.get('name', ''),
             body.get('parent_message_id')
@@ -878,47 +1226,103 @@ class Relay:
         await peer.send(pack_json(MsgType.THREAD_CREATE, result))
 
     async def _handle_thread_join(self, peer: Peer, body: dict) -> None:
-        result = await self.thread_manager.join_thread(
-            body.get('thread_id', 0), peer.db_user_id
-        )
+        thread_id = body.get('thread_id', 0)
+        if not await self._check_thread_access(peer, thread_id):
+            await peer.send(pack_json(MsgType.THREAD_JOIN, {
+                'success': False, 'error': 'not a member of this thread',
+            }))
+            return
+        result = await self.thread_manager.join_thread(thread_id, peer.db_user_id)
         await peer.send(pack_json(MsgType.THREAD_JOIN, result))
 
     async def _handle_thread_leave(self, peer: Peer, body: dict) -> None:
-        result = await self.thread_manager.leave_thread(
-            body.get('thread_id', 0), peer.db_user_id
-        )
+        thread_id = body.get('thread_id', 0)
+        if not await self._check_thread_access(peer, thread_id):
+            await peer.send(pack_json(MsgType.THREAD_LEAVE, {
+                'success': False, 'error': 'not a member of this thread',
+            }))
+            return
+        result = await self.thread_manager.leave_thread(thread_id, peer.db_user_id)
         await peer.send(pack_json(MsgType.THREAD_LEAVE, result))
 
     async def _handle_thread_list(self, peer: Peer, body: dict) -> None:
-        result = await self.thread_manager.get_channel_threads(
-            body.get('channel_id', peer.current_channel_id)
-        )
+        channel_id = body.get('channel_id', peer.current_channel_id)
+        if not channel_id or not await self._check_channel_membership(peer, channel_id):
+            await peer.send(pack_json(MsgType.THREAD_LIST, {
+                'success': False, 'threads': [], 'error': 'not a member of this channel',
+            }))
+            return
+        result = await self.thread_manager.get_channel_threads(channel_id)
         await peer.send(pack_json(MsgType.THREAD_LIST, result))
 
     async def _handle_thread_info(self, peer: Peer, body: dict) -> None:
-        result = await self.thread_manager.get_thread_info(body.get('thread_id', 0))
+        thread_id = body.get('thread_id', 0)
+        if not await self._check_thread_access(peer, thread_id):
+            await peer.send(pack_json(MsgType.THREAD_INFO, {
+                'success': False, 'error': 'not a member of this thread',
+            }))
+            return
+        result = await self.thread_manager.get_thread_info(thread_id)
         await peer.send(pack_json(MsgType.THREAD_INFO, result))
 
     async def _handle_thread_message_send(self, peer: Peer, body: dict) -> None:
+        thread_id = body.get('thread_id', 0)
+        if not await self._check_thread_access(peer, thread_id):
+            await peer.send(pack_json(MsgType.THREAD_MESSAGE_SEND, {
+                'success': False, 'error': 'not a member of this thread',
+            }))
+            return
+        e2e = body.get('e2e')
+        if e2e is not None:
+            e2e_error = await self._validate_e2e(
+                peer, e2e, f"thread:{thread_id}"
+            )
+            if e2e_error:
+                await peer.send(pack_json(MsgType.THREAD_MESSAGE_SEND, {
+                    'success': False, 'error': e2e_error,
+                }))
+                return
+            limit_error = self._e2e_size_error(e2e)
+            if limit_error:
+                await peer.send(pack_json(MsgType.THREAD_MESSAGE_SEND, {
+                    'success': False, 'error': limit_error,
+                }))
+                return
         result = await self.thread_manager.send_thread_message(
-            body.get('thread_id', 0), peer.db_user_id, body.get('content', '')
+            thread_id, peer.db_user_id, body.get('content', ''), e2e=e2e,
         )
         if result.get('success') and result.get('message'):
             result['message']['username'] = peer.display
         await peer.send(pack_json(MsgType.THREAD_MESSAGE_SEND, result))
+        if result.get('success') and result.get('message'):
+            await self._broadcast_to_thread(
+                thread_id,
+                pack_json(MsgType.THREAD_MESSAGE_SEND, result),
+                exclude_user=peer.db_user_id,
+            )
 
     async def _handle_thread_message_history(self, peer: Peer, body: dict) -> None:
+        thread_id = body.get('thread_id', 0)
+        if not await self._check_thread_access(peer, thread_id):
+            await peer.send(pack_json(MsgType.THREAD_MESSAGE_HISTORY, {
+                'success': False, 'messages': [], 'error': 'not a member of this thread',
+            }))
+            return
         result = await self.thread_manager.get_thread_messages(
-            body.get('thread_id', 0),
+            thread_id,
             limit=body.get('limit', 50),
             before=body.get('before')
         )
         await peer.send(pack_json(MsgType.THREAD_MESSAGE_HISTORY, result))
 
     async def _handle_thread_archive(self, peer: Peer, body: dict) -> None:
-        result = await self.thread_manager.archive_thread(
-            body.get('thread_id', 0), peer.db_user_id
-        )
+        thread_id = body.get('thread_id', 0)
+        if not await self._check_thread_access(peer, thread_id):
+            await peer.send(pack_json(MsgType.THREAD_ARCHIVE, {
+                'success': False, 'error': 'not a member of this thread',
+            }))
+            return
+        result = await self.thread_manager.archive_thread(thread_id, peer.db_user_id)
         await peer.send(pack_json(MsgType.THREAD_ARCHIVE, result))
 
     # --- Search handlers ---
@@ -928,10 +1332,33 @@ class Relay:
         if not query:
             await peer.send(pack_json(MsgType.SEARCH_RESULTS, {'success': False, 'error': 'query required'}))
             return
+
+        # Search is scoped to a channel or server the caller can access.
+        # Global search across the database is never allowed.
+        channel_id = body.get('channel_id') or peer.current_channel_id
+        server_id = body.get('server_id') or peer.current_server_id
+        if channel_id:
+            if not await self._check_channel_membership(peer, channel_id):
+                await peer.send(pack_json(MsgType.SEARCH_RESULTS, {
+                    'success': False, 'error': 'not a member of this channel',
+                }))
+                return
+        elif server_id:
+            if not await self._check_server_membership(peer, server_id):
+                await peer.send(pack_json(MsgType.SEARCH_RESULTS, {
+                    'success': False, 'error': 'not a member of this server',
+                }))
+                return
+        else:
+            await peer.send(pack_json(MsgType.SEARCH_RESULTS, {
+                'success': False, 'error': 'channel_id or server_id required',
+            }))
+            return
+
         messages = await self.db.search_messages(
             query,
-            server_id=body.get('server_id'),
-            channel_id=body.get('channel_id'),
+            server_id=None if channel_id else server_id,
+            channel_id=channel_id,
             limit=body.get('limit', 50)
         )
         await peer.send(pack_json(MsgType.SEARCH_RESULTS, {'success': True, 'messages': messages, 'query': query}))
@@ -964,8 +1391,7 @@ class Relay:
             await peer.send(pack_json(MsgType.MSG_PIN, {'success': False, 'error': 'message not found'}))
             return
         channel_id = msg.get('channel_id')
-        member = await self.db.get_server_member(msg.get('server_id', 0), peer.db_user_id)
-        if not member:
+        if not await self._check_channel_membership(peer, channel_id):
             await peer.send(pack_json(MsgType.MSG_PIN, {'success': False, 'error': 'not a member'}))
             return
         ok = await self.db.pin_message(message_id, peer.db_user_id)
@@ -986,6 +1412,9 @@ class Relay:
             await peer.send(pack_json(MsgType.MSG_UNPIN, {'success': False, 'error': 'message not found'}))
             return
         channel_id = msg.get('channel_id')
+        if not await self._check_channel_membership(peer, channel_id):
+            await peer.send(pack_json(MsgType.MSG_UNPIN, {'success': False, 'error': 'not a member'}))
+            return
         ok = await self.db.unpin_message(message_id)
         if ok:
             result = {'success': True, 'message_id': message_id, 'username': peer.display}
@@ -1068,8 +1497,8 @@ class Relay:
 
     async def _handle_member_leave(self, peer: Peer, body: dict) -> None:
         server_id = body.get('server_id', 0)
-        await self.db.remove_member(server_id, peer.db_user_id)
-        await peer.send(pack_json(MsgType.MEMBER_LEAVE, {'success': True, 'server_id': server_id}))
+        result = await self.server_manager.leave_server(server_id, peer.db_user_id)
+        await peer.send(pack_json(MsgType.MEMBER_LEAVE, result))
 
     async def _handle_member_kick(self, peer: Peer, body: dict) -> None:
         result = await self.member_manager.kick_member(
@@ -1087,7 +1516,13 @@ class Relay:
     # --- DM handlers ---
 
     async def _handle_dm_send(self, peer: Peer, body: dict) -> None:
-        recipient_id = body.get('recipient_id', 0)
+        try:
+            recipient_id = int(body.get('recipient_id', 0) or 0)
+        except (TypeError, ValueError):
+            await peer.send(pack_json(MsgType.DM_SEND, {
+                'success': False, 'error': 'invalid recipient_id',
+            }))
+            return
         # Stranger DM gate: respect the recipient's ignore list + auto-ignore setting
         recipient_settings = await self.db.get_user_settings(recipient_id)
         if recipient_id and recipient_id != peer.db_user_id:
@@ -1105,11 +1540,32 @@ class Relay:
                 }))
                 return
 
+        e2e = body.get('e2e')
+        if e2e is not None:
+            lo, hi = sorted((peer.db_user_id, recipient_id))
+            e2e_error = await self._validate_e2e(
+                peer, e2e, f"dm:{lo}:{hi}"
+            )
+            if e2e_error:
+                await peer.send(pack_json(MsgType.DM_SEND, {
+                    'success': False, 'error': e2e_error,
+                }))
+                return
+        limit_error = (
+            self._e2e_size_error(e2e) if e2e is not None
+            else self._attachment_limit_error(body.get('attachments'))
+        )
+        if limit_error:
+            await peer.send(pack_json(MsgType.DM_SEND, {
+                'success': False, 'error': limit_error,
+            }))
+            return
         result = await self.dm_manager.send_dm(
             peer.db_user_id,
             recipient_id,
             body.get('content', ''),
             attachments=body.get('attachments'),
+            e2e=e2e,
         )
         await peer.send(pack_json(MsgType.DM_SEND, result))
         # Push DM to recipient if online
@@ -1207,6 +1663,51 @@ class Relay:
                         except Exception:
                             pass
 
+    async def _handle_publish_keys(self, peer: Peer, body: dict) -> None:
+        ident_b64 = str(body.get("identity_pub", ""))
+        signing_b64 = str(body.get("signing_pub", ""))
+        sig_b64 = str(body.get("identity_sig", ""))
+        try:
+            identity = b64d(ident_b64)
+            signing = b64d(signing_b64)
+            identity_sig = b64d(sig_b64)
+            if len(identity) != 32 or len(signing) != 32:
+                raise ValueError("bad key length")
+        except Exception:
+            await peer.send(pack_json(MsgType.PUBLISH_KEYS, {
+                'success': False, 'error': 'invalid public keys',
+            }))
+            return
+        if not verify_identity(signing, identity, identity_sig):
+            await peer.send(pack_json(MsgType.PUBLISH_KEYS, {
+                'success': False, 'error': 'invalid identity signature',
+            }))
+            return
+        await self.db.set_user_keys(peer.db_user_id, ident_b64, signing_b64)
+        # Refresh member lists so peers see the new key promptly.
+        try:
+            servers = await self.db.get_user_servers(peer.db_user_id)
+            for server in servers:
+                await self._broadcast_member_list_to_server(int(server["id"]))
+        except Exception:
+            pass
+        await peer.send(pack_json(MsgType.PUBLISH_KEYS, {'success': True}))
+
+    async def _handle_key_get(self, peer: Peer, body: dict) -> None:
+        raw_ids = body.get("user_ids", [])
+        ids: list[int] = []
+        if isinstance(raw_ids, list):
+            for value in raw_ids[:500]:
+                try:
+                    ids.append(int(value))
+                except (TypeError, ValueError):
+                    continue
+        keys = await self.db.get_user_keys_many(ids)
+        await peer.send(pack_json(MsgType.USER_KEYS, {
+            'success': True,
+            'keys': {str(uid): key for uid, key in keys.items()},
+        }))
+
     async def _handle_settings_get(self, peer: Peer) -> None:
         settings = await self.db.get_user_settings(peer.db_user_id)
         await peer.send(pack_json(MsgType.SETTINGS_GET, {'success': True, 'settings': settings}))
@@ -1249,15 +1750,30 @@ class Relay:
         room = str(body.get("room", "lobby")).strip() or "lobby"
         display = str(body.get("display", user_id)).strip() or user_id
         ident_b64 = body.get("identity_pub", "")
-        if not user_id or not ident_b64:
-            await peer.send(pack_json(MsgType.ERROR, {"error": "user_id and identity_pub required"}))
+        signing_b64 = body.get("signing_pub", "")
+        identity_sig_b64 = body.get("identity_sig", "")
+        if not user_id or not ident_b64 or not signing_b64 or not identity_sig_b64:
+            await peer.send(pack_json(MsgType.ERROR, {
+                "error": "user_id, identity_pub, signing_pub and identity_sig required",
+            }))
             return
         try:
             identity = b64d(ident_b64)
-            if len(identity) != 32:
+            signing = b64d(signing_b64)
+            identity_sig = b64d(identity_sig_b64)
+            if len(identity) != 32 or len(signing) != 32:
                 raise ValueError("bad key length")
         except Exception:
-            await peer.send(pack_json(MsgType.ERROR, {"error": "invalid identity_pub"}))
+            await peer.send(pack_json(MsgType.ERROR, {"error": "invalid identity bundle"}))
+            return
+        if not verify_identity(signing, identity, identity_sig):
+            await peer.send(pack_json(MsgType.ERROR, {"error": "invalid identity signature"}))
+            return
+        if peer.user_id and peer.user_id != user_id:
+            await peer.send(pack_json(MsgType.ERROR, {"error": "user_id already set"}))
+            return
+        if peer.room and peer.room != room:
+            await peer.send(pack_json(MsgType.ERROR, {"error": "room already set"}))
             return
 
         async with self.lock:
@@ -1268,24 +1784,36 @@ class Relay:
             peer.user_id = user_id
             peer.display = display
             peer.identity_pub = identity
+            peer.signing_pub = signing
+            peer.identity_sig = identity_sig
             peer.room = room
             others = [
                 {
                     "user_id": p.user_id,
                     "display": p.display,
                     "identity_pub": b64(p.identity_pub),
+                    "signing_pub": b64(p.signing_pub),
+                    "identity_sig": b64(p.identity_sig),
                 }
                 for p in room_peers.values()
             ]
             room_peers[user_id] = peer
-            self.peer_count += 1
             self.room_count = len(self.rooms)
 
         await peer.send(
-            pack_json(MsgType.WELCOME, {"user_id": user_id, "room": room, "peers": others})
+            pack_json(MsgType.WELCOME, {
+                "user_id": user_id,
+                "room": room,
+                "peers": others,
+                "max_attachment_bytes": self.max_attachment_bytes,
+            })
         )
         join = pack_json(MsgType.PEER_JOIN, {
-            "user_id": user_id, "display": display, "identity_pub": b64(identity),
+            "user_id": user_id,
+            "display": display,
+            "identity_pub": b64(identity),
+            "signing_pub": b64(signing),
+            "identity_sig": b64(identity_sig),
         })
         await self._broadcast(peer, join, include_self=False)
         log.info("%s joined room %s (%d peers)", user_id, room, len(self.rooms.get(room, {})))
@@ -1295,7 +1823,7 @@ class Relay:
         if not peer.user_id or not peer.room:
             return
         if peer.current_channel_id and peer.current_channel_id in self.channel_peers:
-            self.channel_peers[peer.current_channel_id].discard(peer.user_id)
+            self.channel_peers[peer.current_channel_id].discard(peer.db_user_id)
         if peer.current_channel_id and peer.current_channel_id in self.voice_channel_members:
             if peer.user_id in self.voice_channel_members[peer.current_channel_id]:
                 del self.voice_channel_members[peer.current_channel_id][peer.user_id]
@@ -1305,7 +1833,6 @@ class Relay:
             room_peers = self.rooms.get(peer.room, {})
             if peer.user_id in room_peers and room_peers[peer.user_id] is peer:
                 del room_peers[peer.user_id]
-                self.peer_count -= 1
             if peer.room in self.rooms and not self.rooms[peer.room]:
                 del self.rooms[peer.room]
             self.room_count = len(self.rooms)
@@ -1315,7 +1842,7 @@ class Relay:
             return
         # Clean up channel membership
         if peer.current_channel_id and peer.current_channel_id in self.channel_peers:
-            self.channel_peers[peer.current_channel_id].discard(peer.user_id)
+            self.channel_peers[peer.current_channel_id].discard(peer.db_user_id)
         # Clean up voice channel membership
         if peer.current_channel_id and peer.current_channel_id in self.voice_channel_members:
             if peer.user_id in self.voice_channel_members[peer.current_channel_id]:
@@ -1326,7 +1853,6 @@ class Relay:
             room_peers = self.rooms.get(peer.room, {})
             if peer.user_id in room_peers and room_peers[peer.user_id] is peer:
                 del room_peers[peer.user_id]
-                self.peer_count -= 1
             if peer.room in self.rooms and not self.rooms[peer.room]:
                 del self.rooms[peer.room]
             self.room_count = len(self.rooms)
@@ -1374,6 +1900,26 @@ class Relay:
         for p in all_peers:
             try:
                 await p.send(pkt)
+            except Exception:
+                pass
+
+    async def _broadcast_to_thread(self, thread_id: int, pkt: Packet,
+                                   exclude_user: int = 0) -> None:
+        """Broadcast to connected peers who are members of the thread."""
+        member_ids = set(await self.db.get_thread_members(thread_id))
+        if not member_ids:
+            return
+        async with self.lock:
+            targets = [
+                peer
+                for room_peers in self.rooms.values()
+                for peer in room_peers.values()
+                if peer.db_user_id in member_ids
+                and peer.db_user_id != exclude_user
+            ]
+        for target in targets:
+            try:
+                await target.send(pkt)
             except Exception:
                 pass
 
@@ -1434,7 +1980,8 @@ class Relay:
 
         # Set auth state
         target_peer.db_user_id = user_id
-        target_peer.user_id = str(user_id)
+        if not target_peer.user_id:
+            target_peer.user_id = str(user_id)
         target_peer.display = display
 
         # Send AUTH_SUCCESS to the peer
@@ -1443,6 +1990,7 @@ class Relay:
                 'user_id': user_id,
                 'username': display,
                 'admin_auth': True,
+                'max_attachment_bytes': self.max_attachment_bytes,
             }))
         except Exception:
             return {'success': False, 'error': 'Failed to send to peer'}
@@ -1528,10 +2076,11 @@ class Relay:
         return peers
 
 
-async def main_async(host: str, port: int, upnp: bool = True, admin_auth: bool = False,
+async def main_async(host: str, port: int, upnp: bool = False, admin_auth: bool = False,
                      db_path: str = "labhairliom.db", encrypt_db: bool = True,
                      require_auth: bool = False, auto_auth: bool = False,
-                     tls: bool = False, certfile: str = "", keyfile: str = "") -> None:
+                     tls: bool = True, certfile: str = "", keyfile: str = "",
+                     max_attachment_bytes: int = 0) -> None:
     encryptor = None
     if encrypt_db:
         key_path = Path(db_path).parent / ".labhairliom_key"
@@ -1558,6 +2107,7 @@ async def main_async(host: str, port: int, upnp: bool = True, admin_auth: bool =
     relay.admin_auth_enabled = admin_auth
     relay.require_auth = require_auth
     relay.auto_auth = auto_auth
+    relay.max_attachment_bytes = max_attachment_bytes
     ssl_ctx = None
     if tls:
         if certfile and keyfile:
@@ -1576,6 +2126,13 @@ async def main_async(host: str, port: int, upnp: bool = True, admin_auth: bool =
     server = await asyncio.start_server(relay.handle, host, port, ssl=ssl_ctx)
     addrs = ", ".join(str(s.getsockname()) for s in server.sockets or [])
     log.info("relay listening on %s (database: %s)", addrs, db_path)
+    if not tls and host not in ("127.0.0.1", "::1", "localhost"):
+        log.warning(
+            "TLS is disabled while listening on %s. Credentials, tokens and "
+            "server-mode messages will be sent in clear text. Use --tls with a "
+            "trusted certificate (or a pinned self-signed certificate).",
+            host or "all interfaces",
+        )
     if admin_auth:
         log.info("admin auth enabled — use CLI commands to manage peers")
 
@@ -1707,9 +2264,10 @@ class RelayController:
         encrypt_db: bool = True,
         require_auth: bool = False,
         auto_auth: bool = False,
-        tls: bool = False,
+        tls: bool = True,
         certfile: str = "",
         keyfile: str = "",
+        max_attachment_bytes: int = 0,
     ) -> None:
         self.host = host
         self.port = port
@@ -1730,6 +2288,7 @@ class RelayController:
         self.relay.admin_auth_enabled = admin_auth
         self.relay.require_auth = require_auth
         self.relay.auto_auth = auto_auth
+        self.relay.max_attachment_bytes = max_attachment_bytes
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -1771,6 +2330,7 @@ class RelayController:
                 log.info("database encryption enabled (key: %s)", key_path)
             db = Database(self.db_path, encryptor=encryptor)
             await db.connect()
+            await db.update_all_users_offline()
             self.relay.db = db
             self.relay.auth_handler = AuthHandler(db)
             self.relay.server_manager = ServerManager(db)
@@ -1798,7 +2358,7 @@ class RelayController:
             started = True
             addrs = ", ".join(str(s.getsockname()) for s in server.sockets or [])
             log.info("relay listening on %s (database: %s)", addrs, self.db_path)
-            self.status(f"Running — {addrs}")
+            self.status(f"Running — {addrs}{' (TLS)' if self.tls else ' (no TLS)'}")
             if self.upnp and self.host in ("0.0.0.0", ""):
                 from shared.upnp import setup_port_mapping
 
@@ -1851,9 +2411,10 @@ class RelayWindow:
         encrypt_db: bool = True,
         require_auth: bool = False,
         auto_auth: bool = False,
-        tls: bool = False,
+        tls: bool = True,
         certfile: str = "",
         keyfile: str = "",
+        max_attachment_bytes: int = 0,
     ) -> None:
         import tkinter as tk
         from tkinter import ttk
@@ -1871,15 +2432,19 @@ class RelayWindow:
         self.tls = tls
         self.certfile = certfile
         self.keyfile = keyfile
+        self.max_attachment_bytes = max_attachment_bytes
 
         frame = ttk.Frame(self.root, padding=18)
         frame.grid(sticky="nsew")
         ttk.Label(frame, text="Labhair-liom Relay", font=("TkDefaultFont", 16, "bold")).grid(
             row=0, column=0, columnspan=2, sticky="w"
         )
-        ttk.Label(frame, text="Routes encrypted traffic only — it cannot read messages.").grid(
-            row=1, column=0, columnspan=2, sticky="w", pady=(2, 16)
-        )
+        ttk.Label(
+            frame,
+            text="Room mode routes opaque ciphertext. Server mode stores messages, "
+                 "so protect it with TLS and access control.",
+            wraplength=340,
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 16))
 
         self.host_var = tk.StringVar(value=host)
         self.port_var = tk.StringVar(value=str(port))
@@ -1929,6 +2494,15 @@ class RelayWindow:
         self.manage_btn = ttk.Button(frame, text="Manage connected users", command=self.open_user_list, state="disabled")
         self.manage_btn.grid(row=15, column=0, columnspan=2, sticky="ew", pady=(6, 0))
 
+        self.max_attachment_var = tk.StringVar(value=str(max_attachment_bytes))
+        ttk.Label(frame, text="Max attachment bytes (0 = unlimited)").grid(
+            row=16, column=0, sticky="w", pady=(8, 3)
+        )
+        self.max_attachment_entry = ttk.Entry(
+            frame, textvariable=self.max_attachment_var, width=23
+        )
+        self.max_attachment_entry.grid(row=16, column=1, sticky="ew", pady=(8, 3))
+
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.update_idletasks()
         self.root.geometry("")
@@ -1949,7 +2523,15 @@ class RelayWindow:
             self.state_var.set("Invalid port")
             self.details_var.set("Enter a port number from 1 to 65535.")
             return
-        host = self.host_var.get().strip() or "0.0.0.0"
+        try:
+            max_attachment = int(self.max_attachment_var.get().strip() or "0")
+            if max_attachment < 0:
+                raise ValueError
+        except ValueError:
+            self.state_var.set("Invalid attachment limit")
+            self.details_var.set("Enter a non-negative byte count, or 0 for unlimited.")
+            return
+        host = self.host_var.get().strip() or "127.0.0.1"
         self.db_path = self.db_var.get().strip() or "labhairliom.db"
         self.controller = RelayController(
             host, port, self.upnp_var.get(), self.tor_var.get(),
@@ -1958,6 +2540,7 @@ class RelayWindow:
             encrypt_db=self.encrypt_var.get(), require_auth=self.require_auth_var.get(),
             auto_auth=self.auto_auth_var.get(),
             tls=self.tls, certfile=self.certfile, keyfile=self.keyfile,
+            max_attachment_bytes=max_attachment,
         )
         self.host_entry.configure(state="disabled")
         self.port_entry.configure(state="disabled")
@@ -1967,6 +2550,7 @@ class RelayWindow:
         self.tor_check.configure(state="disabled")
         self.require_auth_check.configure(state="disabled")
         self.auto_auth_check.configure(state="disabled")
+        self.max_attachment_entry.configure(state="disabled")
         self.button.configure(state="disabled", text="Starting…")
         self.state_var.set("Starting")
         self.details_var.set("Opening the relay socket…")
@@ -1996,6 +2580,7 @@ class RelayWindow:
                 self.tor_check.configure(state="normal")
                 self.require_auth_check.configure(state="normal")
                 self.auto_auth_check.configure(state="normal")
+                self.max_attachment_entry.configure(state="normal")
             else:
                 self.state_var.set("Start failed")
                 self.details_var.set(event)
@@ -2009,6 +2594,7 @@ class RelayWindow:
                 self.tor_check.configure(state="normal")
                 self.require_auth_check.configure(state="normal")
                 self.auto_auth_check.configure(state="normal")
+                self.max_attachment_entry.configure(state="normal")
         if self.controller and self.controller.running:
             self.stats_var.set(f"{self.controller.peer_count()} peers in {self.controller.room_count()} rooms")
         else:
@@ -2221,10 +2807,19 @@ def _setup_hidden_service(port: int, control_port: int, control_host: str) -> To
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="E2E LABHAIR_LIOM chat relay (untrusted)")
-    ap.add_argument("--host", default="0.0.0.0")
+    ap = argparse.ArgumentParser(
+        description="Labhair-liom relay (room mode is E2E; server mode is relay-trusted)"
+    )
+    ap.add_argument(
+        "--host", default="127.0.0.1",
+        help="bind address (default: 127.0.0.1; use 0.0.0.0 for LAN access)",
+    )
     ap.add_argument("--port", type=int, default=9473)
-    ap.add_argument("--no-upnp", dest="upnp", action="store_false", help="disable UPnP port mapping")
+    ap.add_argument(
+        "--upnp", dest="upnp", action="store_true", default=False,
+        help="map the relay port via UPnP (opt-in)",
+    )
+    ap.add_argument("--no-upnp", dest="upnp", action="store_false", help=argparse.SUPPRESS)
     ap.add_argument("--tor", action="store_true", help="create a Tor hidden service")
     ap.add_argument("--tor-control-port", type=int, default=9051, help="Tor ControlPort (default: 9051)")
     ap.add_argument("--tor-control-host", default="127.0.0.1", help="Tor ControlPort host")
@@ -2237,9 +2832,20 @@ def main() -> None:
     ap.add_argument("--auto-auth", action="store_true", help="automatically authenticate new peers without operator approval")
     ap.add_argument("--gui", action="store_true", help="open the relay start/stop control window")
     ap.add_argument("--no-gui", action="store_true", help="run in the terminal (also disables the GUI in the packaged app)")
-    ap.add_argument("--tls", action="store_true", help="enable TLS encryption (auto-generates self-signed cert if no cert/key provided)")
+    ap.add_argument(
+        "--tls", dest="tls", action="store_true", default=True,
+        help="enable TLS (default; auto-generates a self-signed cert if no cert/key is provided)",
+    )
+    ap.add_argument(
+        "--no-tls", dest="tls", action="store_false",
+        help="disable TLS (plain TCP; only for local/trusted networks)",
+    )
     ap.add_argument("--certfile", default="", help="path to TLS certificate file (PEM)")
     ap.add_argument("--keyfile", default="", help="path to TLS private key file (PEM)")
+    ap.add_argument(
+        "--max-attachment-size", type=int, default=0, metavar="BYTES",
+        help="maximum total decoded attachment bytes per message (0 = unlimited; default)",
+    )
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
     logging.basicConfig(
@@ -2260,6 +2866,7 @@ def main() -> None:
                 encrypt_db=args.encrypt_db, require_auth=args.require_auth,
                 auto_auth=args.auto_auth,
                 tls=args.tls, certfile=args.certfile, keyfile=args.keyfile,
+                max_attachment_bytes=args.max_attachment_size,
             ).run()
         except Exception as exc:
             print(f"Could not open relay UI: {exc}", file=sys.stderr)
@@ -2274,7 +2881,8 @@ def main() -> None:
         asyncio.run(main_async(args.host, args.port, upnp=args.upnp, admin_auth=args.admin_auth,
                                db_path=db_path, encrypt_db=args.encrypt_db,
                                require_auth=args.require_auth, auto_auth=args.auto_auth,
-                               tls=args.tls, certfile=args.certfile, keyfile=args.keyfile))
+                               tls=args.tls, certfile=args.certfile, keyfile=args.keyfile,
+                               max_attachment_bytes=args.max_attachment_size))
     except KeyboardInterrupt:
         print()
 

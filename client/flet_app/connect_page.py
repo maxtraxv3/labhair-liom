@@ -30,7 +30,7 @@ class ConnectPage:
         )
 
         subtitle = ft.Text(
-            "End-to-end encrypted chat",
+            "Self-hosted chat · original Discord-inspired UI",
             size=14,
             color=FG_DIM,
             text_align=ft.TextAlign.CENTER,
@@ -53,6 +53,30 @@ class ConnectPage:
             content_padding=12,
             text_size=14,
             autofocus=True,
+        )
+
+        self._tls_check = ft.Checkbox(
+            label="Use TLS (recommended)",
+            value=self.client.tls,
+            fill_color=ACCENT,
+            check_color=FG,
+            label_style=ft.TextStyle(color=FG_DIM, size=12),
+        )
+
+        self._identity_picker = ft.FilePicker(on_result=self._on_identity_picked)
+        self.page.overlay.append(self._identity_picker)
+        self._identity_label = ft.Text(
+            f"Identity: {self.client.own_fingerprint()}",
+            color=FG_MUTED, size=11, text_align=ft.TextAlign.CENTER,
+        )
+        self._restore_identity_btn = ft.TextButton(
+            "Restore identity backup",
+            icon=ft.Icons.RESTORE,
+            tooltip="Restore this account's E2E identity before signing in",
+            on_click=lambda e: self._identity_picker.pick_files(
+                dialog_title="Choose encrypted identity backup",
+                allowed_extensions=["json"],
+            ),
         )
 
         self._mode_tabs = ft.Tabs(
@@ -181,6 +205,11 @@ class ConnectPage:
                 subtitle,
                 ft.Divider(height=1, color=DIVIDER),
                 self._host_field,
+                self._tls_check,
+                ft.Row([
+                    self._identity_label,
+                    self._restore_identity_btn,
+                ], spacing=6, alignment=ft.MainAxisAlignment.CENTER),
                 self._mode_tabs,
                 self._fields_container,
                 self._error_text,
@@ -250,6 +279,87 @@ class ConnectPage:
 
         self.page.run_task(self._do_connect, host)
 
+    def _on_identity_picked(self, e: ft.FilePickerResultEvent):
+        if not e.files or not e.files[0].path:
+            return
+        path = e.files[0].path
+        pass_field = ft.TextField(
+            label="Backup passphrase", password=True, can_reveal_password=True,
+            bgcolor=BG_INPUT, color=FG, border_color=DIVIDER,
+            border_radius=8, content_padding=12, text_size=14, autofocus=True,
+        )
+        error = ft.Text("", color="#f23f43", size=11)
+
+        def do_restore(ev):
+            passphrase = pass_field.value or ""
+            if not passphrase:
+                error.value = "Enter the backup passphrase."
+                self.page.update()
+                return
+            pass_field.value = ""
+            self._discard_identity_dialog(dialog)
+            self.page.run_task(self._restore_identity, path, passphrase)
+
+        dialog = ft.AlertDialog(
+            title=ft.Text("Restore identity backup", color=FG),
+            content=ft.Container(
+                content=ft.Column([
+                    ft.Text(
+                        "Restore before signing in so the restored key is the "
+                        "first identity published for this session.",
+                        color=FG_DIM, size=11,
+                    ),
+                    pass_field,
+                    error,
+                ], spacing=10),
+                width=340,
+            ),
+            bgcolor=BG_DARK,
+            actions=[
+                ft.TextButton(
+                    "Cancel",
+                    on_click=lambda ev: self._discard_identity_dialog(
+                        dialog, pass_field
+                    ),
+                ),
+                ft.ElevatedButton(
+                    "Restore", bgcolor=ACCENT, color=FG,
+                    on_click=do_restore,
+                ),
+            ],
+        )
+        self.page.overlay.append(dialog)
+        dialog.open = True
+        self.page.update()
+
+    def _discard_identity_dialog(self, dialog: ft.AlertDialog, *fields):
+        for field in fields:
+            try:
+                field.value = ""
+            except Exception:
+                pass
+        dialog.open = False
+        if dialog in self.page.overlay:
+            self.page.overlay.remove(dialog)
+        self.page.update()
+
+    async def _restore_identity(self, path: str, passphrase: str):
+        try:
+            await self.client.restore_identity_backup(
+                path, passphrase, publish=False
+            )
+        except Exception as exc:
+            self._error_text.value = f"Restore failed: {exc}"
+            self._status_text.value = ""
+            self.page.update()
+            return
+        self._identity_label.value = (
+            f"Identity: {self.client.own_fingerprint()}"
+        )
+        self._status_text.value = "Identity restored. Sign in to use it."
+        self._error_text.value = ""
+        self.page.update()
+
     async def _do_connect(self, host: str):
         try:
             if ":" in host:
@@ -262,6 +372,7 @@ class ConnectPage:
             self.client.host = host_part
             self.client.port = port
             self.client.room = "lobby"
+            self.client.tls = bool(self._tls_check.value)
 
             if self._mode == "signin":
                 username = self._signin_fields.controls[0].value.strip()
@@ -311,6 +422,7 @@ class ConnectPage:
                             if self._mode == "signin"
                             else self._register_fields.controls[0].value)
                 self._settings.last_username = username.strip() if username else ""
+                self._settings.last_tls = bool(self._tls_check.value)
                 self._settings.save()
                 self.on_connected()
 

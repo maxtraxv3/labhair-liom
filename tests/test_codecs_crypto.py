@@ -6,14 +6,33 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import struct
+
 import numpy as np
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from shared.adpcm import ADPCMCodec, ADPCMFrame, FRAME_SAMPLES as ADPCM_FRAME_SAMPLES, WIRE_TAG
+from shared.adpcm import (
+    ADPCMCodec,
+    ADPCMFrame,
+    BYTES_PER_FRAME,
+    FRAME_SAMPLES as ADPCM_FRAME_SAMPLES,
+    SAMPLE_RATE as ADPCM_SAMPLE_RATE,
+    WIRE_TAG,
+)
 from shared.labhair_liom import LabhairLiomDecoder, LabhairLiomEncoder, LabhairLiomFrame
-from shared.crypto import derive_session, generate_identity, new_ephemeral
+from shared.crypto import (
+    derive_session,
+    generate_identity,
+    generate_signing_identity,
+    new_ephemeral,
+    sign_identity,
+    sign_key_exchange,
+    verify_identity,
+    verify_key_exchange,
+)
 from shared.protocol import FrameReader, MsgType, Packet, pack_json
 
 
@@ -52,19 +71,76 @@ def test_e2e_crypto() -> None:
     print("OK e2e_crypto")
 
 
+def test_identity_and_key_exchange_signatures() -> None:
+    id_priv, id_pub = generate_identity()
+    sign_priv, sign_pub = generate_signing_identity()
+
+    identity_sig = sign_identity(sign_priv, id_pub)
+    assert verify_identity(sign_pub, id_pub, identity_sig)
+    assert not verify_identity(sign_pub, id_pub, b"\x00" * 64)
+
+    eph_priv, eph_pub = new_ephemeral()
+    kx_sig = sign_key_exchange(sign_priv, "alice", "bob", id_pub, eph_pub)
+    assert verify_key_exchange(sign_pub, "alice", "bob", id_pub, eph_pub, kx_sig)
+    assert not verify_key_exchange(sign_pub, "alice", "carol", id_pub, eph_pub, kx_sig)
+    assert not verify_key_exchange(sign_pub, "mallory", "bob", id_pub, eph_pub, kx_sig)
+
+
+def test_ratchet_replay_and_out_of_order() -> None:
+    id_a, pub_a = generate_identity()
+    id_b, pub_b = generate_identity()
+    eph_a, epub_a = new_ephemeral()
+    eph_b, epub_b = new_ephemeral()
+    a_init = pub_a < pub_b
+    sess_a = derive_session(id_a, eph_a, pub_b, epub_b, i_am_initiator=a_init)
+    sess_b = derive_session(id_b, eph_b, pub_a, epub_a, i_am_initiator=not a_init)
+
+    ct0 = sess_a.encrypt(b"zero")
+    ct1 = sess_a.encrypt(b"one")
+    ct2 = sess_a.encrypt(b"two")
+
+    # Deliver 0, 2, then the skipped 1.
+    assert sess_b.decrypt(ct0) == b"zero"
+    assert sess_b.decrypt(ct2) == b"two"
+    assert sess_b.decrypt(ct1) == b"one"
+
+    # Both delivered counters are now spent.
+    with pytest.raises(ValueError):
+        sess_b.decrypt(ct0)
+    with pytest.raises(ValueError):
+        sess_b.decrypt(ct2)
+
+
+def test_forged_counter_does_not_advance_ratchet() -> None:
+    id_a, pub_a = generate_identity()
+    id_b, pub_b = generate_identity()
+    eph_a, epub_a = new_ephemeral()
+    eph_b, epub_b = new_ephemeral()
+    a_init = pub_a < pub_b
+    sess_a = derive_session(id_a, eph_a, pub_b, epub_b, i_am_initiator=a_init)
+    sess_b = derive_session(id_b, eph_b, pub_a, epub_a, i_am_initiator=not a_init)
+
+    valid = sess_a.encrypt(b"real")
+    forged = struct.pack("!Q", 5) + b"\x00" * 16
+    with pytest.raises(Exception):
+        sess_b.decrypt(forged)
+    # Authentication failure must not have advanced the receive chain.
+    assert sess_b.decrypt(valid) == b"real"
+
+
 def test_adpcm_roundtrip() -> None:
     enc = ADPCMCodec(dtx=False)
     dec = ADPCMCodec(dtx=False)
 
-    # 440 Hz tone at 8 kHz
-    t = np.arange(ADPCM_FRAME_SAMPLES) / 8000.0
+    # 440 Hz tone at the codec's native sample rate
+    t = np.arange(ADPCM_FRAME_SAMPLES) / float(ADPCM_SAMPLE_RATE)
     pcm = (0.4 * np.sin(2 * np.pi * 440 * t) * 32767).astype(np.int16)
 
     blob = enc.encode(pcm)
     assert blob is not None
     fr = ADPCMFrame.unpack(blob)
     assert not fr.dtx
-    assert len(fr.data) == 80  # BYTES_PER_FRAME
+    assert len(fr.data) == BYTES_PER_FRAME
     assert WIRE_TAG == "ADPCM/ima-v1"
 
     out = dec.decode(blob)

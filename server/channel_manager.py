@@ -70,11 +70,11 @@ class ChannelManager:
         if updates:
             set_clause = ', '.join(f"{k} = ?" for k in updates.keys())
             values = list(updates.values()) + [channel_id]
-            await self.db.db.execute(
+            await self.db.backend.execute(
                 f"UPDATE channels SET {set_clause} WHERE id = ?",
                 values
             )
-            await self.db.db.commit()
+            await self.db.backend.commit()
 
         return {'success': True}
 
@@ -95,12 +95,12 @@ class ChannelManager:
         return {'success': True}
 
     async def _check_permission(self, user_id: int, server_id: int, permission: int) -> bool:
+        if not await self.db.is_member(server_id, user_id):
+            return False
         roles = await self.db.get_user_roles(user_id, server_id)
+        effective = 0
         for role in roles:
-            if role['name'] == '@everyone':
-                if (role['permissions'] & permission) == permission:
-                    return True
-        for role in roles:
-            if (role['permissions'] & permission) == permission:
-                return True
-        return False
+            effective |= role['permissions']
+        if effective & Permissions.ADMINISTRATOR:
+            return True
+        return (effective & permission) == permission

@@ -2,8 +2,12 @@
 """Build Windows .exe files using PyInstaller.
 
 Usage (on Windows):
-    pip install pyinstaller
+    pip install -r requirements.txt
+    pip install -r requirements-build.txt
     python build.py
+
+``requirements-build.txt`` installs PyInstaller and ``flet-cli``; the latter
+provides the PyInstaller hook that bundles the Flet/Flutter desktop runtime.
 
 Produces:
     dist/labhairliom-relay.exe   — relay server (console)
@@ -65,8 +69,21 @@ def build_client() -> None:
         "--name", "labhairliom-client",
         "--windowed",
         "--hidden-import", "client",
-        "--hidden-import", "client.gui",
+        "--hidden-import", "client.gui_flet",
         "--hidden-import", "client.main",
+        "--hidden-import", "client.flet_app",
+        "--hidden-import", "client.flet_app.app",
+        "--hidden-import", "client.flet_app.connect_page",
+        "--hidden-import", "client.flet_app.server_bar",
+        "--hidden-import", "client.flet_app.channel_panel",
+        "--hidden-import", "client.flet_app.chat_view",
+        "--hidden-import", "client.flet_app.member_panel",
+        "--hidden-import", "client.flet_app.dialogs",
+        "--hidden-import", "client.flet_app.dm_view",
+        "--hidden-import", "client.flet_app.thread_panel",
+        "--hidden-import", "client.flet_app.viewer",
+        "--hidden-import", "client.flet_app.audio_settings",
+        "--hidden-import", "client.flet_app.theme",
         "--hidden-import", "client.audio_io",
         "--hidden-import", "client.video_io",
         "--hidden-import", "client.screencap",
@@ -81,6 +98,8 @@ def build_client() -> None:
         "--hidden-import", "shared.upnp",
         "--hidden-import", "shared.database",
         "--hidden-import", "shared.auth",
+        "--hidden-import", "shared.tls",
+        "--hidden-import", "shared.identity",
         "--hidden-import", "server.thread_manager",
         "--hidden-import", "aiosqlite",
         "--hidden-import", "bcrypt",
@@ -103,6 +122,8 @@ if __name__ == "__main__":
     else:
         print("This script is designed to run on Windows.")
         print("Use GitHub Actions or a Windows VM for cross-platform builds.")
-        print("\nFor local Linux testing, you can still run the .spec files:")
+        print("\nFor Linux/macOS, use the PyInstaller specs or flet pack:")
         print("  pyinstaller labhairliom-relay.spec")
         print("  pyinstaller labhairliom-client.spec")
+        print("  flet pack client/gui_flet.py -n labhairliom-client -y")
+        print("See BUILDING.md for details.")

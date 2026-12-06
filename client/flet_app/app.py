@@ -33,6 +33,7 @@ class LabhairLiomApp:
     def __init__(self, page: ft.Page, client: ChatClient):
         self.page = page
         self.client = client
+        self.client.on_status = self._on_status
 
         # Panels (created after connect)
         self.server_bar: ServerBar | None = None
@@ -463,6 +464,19 @@ class LabhairLiomApp:
         for msg in messages:
             self.chat_view.add_message(msg)
 
+    def _on_status(self, message: str):
+        """Show client status/errors in the desktop UI."""
+        try:
+            snack = ft.SnackBar(
+                content=ft.Text(message, color=FG),
+                bgcolor=BG_DARK,
+            )
+            self.page.snack_bar = snack
+            snack.open = True
+            self.page.update()
+        except Exception:
+            pass
+
     def _on_message_received(self, msg: dict):
         """Client received a real-time message — append to chat view."""
         if not self.chat_view:
@@ -562,11 +576,31 @@ class LabhairLiomApp:
 
 
 def main(page: ft.Page):
-    """Flet entry point. Imports and creates the ChatClient."""
+    """Fallback Flet entry point. Prefer ``client/gui_flet.py``."""
     from client.main import ChatClient
 
-    client = ChatClient()
-    app = LabhairLiomApp(page, client)
+    client = ChatClient(
+        host="127.0.0.1",
+        port=9473,
+        room="lobby",
+        user_id="",
+        display="user",
+        voice=False,
+        video=False,
+        screen=False,
+        cam=0,
+        monitor=0,
+        ascii_w=120,
+        ascii_h=40,
+        ascii_fps=6,
+        screen_w=1920,
+        screen_h=1080,
+        screen_fps=30,
+        mode=5,
+        pixel=False,
+        tls=True,
+    )
+    LabhairLiomApp(page, client)
 
 
 if __name__ == "__main__":

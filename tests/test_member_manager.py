@@ -15,7 +15,8 @@ from server.member_manager import MemberManager
 async def db():
     d = Database(":memory:")
     await d.connect()
-    return d
+    yield d
+    await d.close()
 
 
 @pytest_asyncio.fixture

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Optional
 
 
@@ -48,14 +49,31 @@ class ThreadManager:
         thread['members'] = members
         return {'success': True, 'thread': thread}
 
-    async def send_thread_message(self, thread_id: int, user_id: int, content: str) -> dict:
-        if not content or not content.strip():
-            return {'success': False, 'error': 'content required'}
+    async def send_thread_message(
+        self, thread_id: int, user_id: int, content: str,
+        e2e: Optional[dict] = None,
+    ) -> dict:
         thread = await self.db.get_thread(thread_id)
         if not thread:
             return {'success': False, 'error': 'thread not found'}
         if not await self.db.is_thread_member(thread_id, user_id):
             return {'success': False, 'error': 'not a thread member'}
+
+        if e2e is not None:
+            if not isinstance(e2e, dict):
+                return {'success': False, 'error': 'invalid e2e envelope'}
+            envelope = json.dumps(e2e, separators=(",", ":"))
+            msg_id = await self.db.save_message(
+                thread['channel_id'], user_id, envelope,
+                thread_id=thread_id, is_e2e=True,
+            )
+            return {'success': True, 'message': {
+                'id': msg_id, 'content': envelope, 'is_e2e': True,
+                'author_id': user_id, 'thread_id': thread_id,
+            }}
+
+        if not content or not content.strip():
+            return {'success': False, 'error': 'content required'}
         msg_id = await self.db.save_message(
             thread['channel_id'], user_id, content.strip(), thread_id=thread_id
         )
